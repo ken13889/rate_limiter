@@ -8,9 +8,9 @@ Install from a local checkout:
 
 pip install .
 
-Install directly from Git:
+Install directly from a private Git repository:
 
-pip install git+https://github.com/your-org/adaptive-rate-limiter.git
+pip install "git+ssh://git@github.com/your-org/adaptive-rate-limiter.git"
 
 Optional extras:
 
@@ -118,6 +118,12 @@ Install dev dependencies and run the test suite:
 pip install .[dev]
 pytest
 
+GitHub Actions runs the same validation before publish-oriented changes are merged:
+
+- editable install with dev dependencies
+- pytest
+- source and wheel build via pyproject
+
 ## Package Surface
 
 Primary imports:
@@ -133,3 +139,4 @@ Primary imports:
 ## License
 
 MIT
+

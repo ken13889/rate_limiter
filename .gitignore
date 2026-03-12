@@ -1,2 +1,15 @@
-/.pytest_cache
-/dist
+/.pytest_cache/
+/dist/
+/build/
+/src/*.egg-info/
+/src/*.egg-info
+/__pycache__/
+**/__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.coverage
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/

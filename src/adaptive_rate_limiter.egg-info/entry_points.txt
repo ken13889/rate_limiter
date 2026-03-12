@@ -1,2 +1,0 @@
-[console_scripts]
-rate-limiter-grafana = rate_limiter.grafana:main
