@@ -67,6 +67,96 @@ asyncio.run(main())
 
 Telemetry is optional. If you do not pass a telemetry sink, the limiter uses a no-op sink and behaves exactly like a core-only rate limiter.
 
+## OpenAI Client Example
+
+If you want to use the limiter directly around the official OpenAI Python client, see [`examples/openai_async_client.py`](examples/openai_async_client.py).
+
+The important integration details are:
+
+- The limiter can tell you that a request is blocked and how long it has been waiting via `on_wait` / `on_stall` hooks.
+- It does not expose a true queue position or FIFO queue length, because it schedules by learned scope state rather than maintaining an explicit request queue.
+- Call `acquire()` before the API request.
+- Use `client.responses.stream(...)` and print `response.output_text.delta` events as they arrive.
+- Pass `actual_tokens` from the final streamed response so category estimates improve over time.
+- On `APIStatusError`, forward `exc.response.headers` into `record_result()` so the limiter still learns from `429` responses.
+- Disable OpenAI SDK retries (`max_retries=0`) if you want the limiter to learn from the first `429` instead of only seeing the SDK's final outcome.
+
+The example also shows a terminal queue reporter that prints limiter status every 5 seconds while `acquire()` is blocked.
+
+Minimal pattern:
+
+```python
+import openai
+import sys
+from openai import AsyncOpenAI
+
+from rate_limiter import AdaptiveRateSemaphore, InMemoryStateStore
+
+
+async def call_openai(client: AsyncOpenAI, limiter: AdaptiveRateSemaphore) -> str:
+    estimated_tokens = await limiter.acquire(
+        vendor="openai",
+        model="gpt-5.2",
+        category="responses",
+    )
+
+    try:
+        async with client.responses.stream(
+            model="gpt-5.2",
+            input="Write a haiku about rate limiting.",
+        ) as stream:
+            async for event in stream:
+                if event.type == "response.output_text.delta":
+                    sys.stdout.write(event.delta)
+                    sys.stdout.flush()
+            response = await stream.get_final_response()
+    except openai.APIStatusError as exc:
+        await limiter.record_result(
+            vendor="openai",
+            model="gpt-5.2",
+            category="responses",
+            estimated_tokens=estimated_tokens,
+            headers=dict(exc.response.headers),
+            status_code=exc.status_code,
+            error_message=str(exc),
+        )
+        raise
+
+    await limiter.record_result(
+        vendor="openai",
+        model="gpt-5.2",
+        category="responses",
+        estimated_tokens=estimated_tokens,
+        actual_tokens=response.usage.total_tokens if response.usage else None,
+        status_code=200,
+    )
+    sys.stdout.write("\n")
+    return response.output_text
+
+
+client = AsyncOpenAI(max_retries=0)
+limiter = AdaptiveRateSemaphore(store=InMemoryStateStore())
+```
+
+## Synthetic Benchmarking
+
+The repository also includes a synthetic benchmark harness at [`benchmarks/run_synthetic_adaptive_growth.py`](benchmarks/run_synthetic_adaptive_growth.py).
+
+It launches many fake requests across multiple vendor/model scopes, sleeps to simulate model runtime, records results back into the limiter, and writes CSV/JSON/PNG artifacts under `benchmark_results/`.
+
+Useful runs:
+
+```bash
+python benchmarks/run_synthetic_adaptive_growth.py --requests-per-scope 50
+python benchmarks/run_synthetic_adaptive_growth.py --requests-per-scope 100 --api-limit-per-window 50 --api-window-seconds 60
+```
+
+Notes:
+
+- The benchmark is a repository tool, not part of the published package surface.
+- PNG plots are generated when `matplotlib` is installed; CSV and JSON summaries are always written.
+- `--api-limit-per-window` simulates an upstream sliding-window cap and records synthetic `429` feedback with `retry-after`.
+
 ## Operational Defaults
 
 - Scope validation is strict by default. Empty or non-string vendor and model values raise instead of being silently folded into a shared bucket.

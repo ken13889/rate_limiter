@@ -1,6 +1,7 @@
 /.pytest_cache/
 /dist/
 /build/
+/benchmark_results/
 /src/*.egg-info/
 /__pycache__/
 **/__pycache__/
