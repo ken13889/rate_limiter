@@ -925,7 +925,11 @@ class AdaptiveRateSemaphore:
                             )
 
                 _update_adaptive_ceiling(
-                    state, policy, is_rate_limited=is_rate_limited, now=now,
+                    state,
+                    policy,
+                    is_rate_limited=is_rate_limited,
+                    is_success=is_success,
+                    now=now,
                 )
                 _clamp_state(state, policy)
                 state.updated_at = now
@@ -957,12 +961,23 @@ class AdaptiveRateSemaphore:
             )
 
             if actual_tokens is not None and category is not None:
-                await self._update_category_tokens(
-                    vendor=vendor,
-                    model=model,
-                    category=category,
-                    actual_tokens=actual_tokens,
-                )
+                try:
+                    await self._update_category_tokens(
+                        vendor=vendor,
+                        model=model,
+                        category=category,
+                        actual_tokens=actual_tokens,
+                    )
+                except Exception as exc:
+                    if self._debug_raise_errors:
+                        raise
+                    # Category EMA is secondary to the core limiter state.
+                    self._log_internal_error(
+                        "category token update failed after core state commit; ignoring",
+                        exc,
+                        vendor=vendor,
+                        model=model,
+                    )
         except Exception as exc:
             if self._fail_open_on_error:
                 self._log_internal_error(
@@ -1472,6 +1487,7 @@ def _update_adaptive_ceiling(
     policy: ScopePolicy,
     *,
     is_rate_limited: bool,
+    is_success: bool,
     now: float,
 ) -> None:
     """Adjust effective ceiling based on sustained utilization or rate-limit failures.
@@ -1512,6 +1528,11 @@ def _update_adaptive_ceiling(
             )
             state.ceiling_last_adjusted_at = now
         state.ceiling_consecutive_at_max = 0
+        return
+
+    if not is_success:
+        # Neutral/non-success outcomes must not count toward ceiling growth.
+        state.ceiling_consecutive_at_max = max(0, state.ceiling_consecutive_at_max - 1)
         return
 
     # Track sustained utilization near ceiling.

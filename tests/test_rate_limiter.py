@@ -78,6 +78,25 @@ class BrokenStore:
         raise RuntimeError("store unavailable")
 
 
+class FailSecondMutateStore:
+    def __init__(self) -> None:
+        self._calls = 0
+        self._state: dict[str, dict[str, str]] = {}
+
+    async def mutate(self, key: str, ttl_seconds: int, mutator):
+        self._calls += 1
+        if self._calls == 2:
+            raise RuntimeError("category store update failed")
+        current = dict(self._state.get(key, {}))
+        new_mapping, result = mutator(current, 100.0)
+        if new_mapping is not None:
+            self._state[key] = dict(new_mapping)
+        return result
+
+    async def current_time(self) -> float:
+        return 100.0
+
+
 @pytest.mark.asyncio
 async def test_category_estimate_is_learned_after_record_result() -> None:
     clock = FakeClock()
@@ -661,6 +680,78 @@ async def test_record_result_uses_exploration_steps_only_without_headers() -> No
     state = await limiter.inspect_state(vendor="openai", model="gpt-5")
     assert state.request_rate == pytest.approx(1.4)
     assert state.token_rate == pytest.approx(200.0)
+
+
+@pytest.mark.asyncio
+async def test_adaptive_ceiling_grows_only_on_successes() -> None:
+    limiter = AdaptiveRateSemaphore(
+        store=InMemoryStateStore(),
+        default_policy=ScopePolicy(
+            initial_request_rate=1.0,
+            max_request_rate=1.0,
+            initial_token_rate=100.0,
+            max_token_rate=100.0,
+            absolute_max_request_rate=4.0,
+            absolute_max_token_rate=400.0,
+            ceiling_sustain_successes=2,
+            ceiling_min_interval_seconds=0.0,
+            startup_successes=0,
+            request_additive_increase=0.2,
+            token_additive_increase=20.0,
+        ),
+    )
+
+    for _ in range(5):
+        await limiter.record_result(
+            vendor="openai",
+            model="gpt-5",
+            actual_tokens=100,
+            status_code=200,
+        )
+
+    before_error = await limiter.inspect_state(vendor="openai", model="gpt-5")
+    assert before_error.ceiling_request_rate == pytest.approx(1.44)
+
+    await limiter.record_result(
+        vendor="openai",
+        model="gpt-5",
+        status_code=503,
+    )
+
+    after_error = await limiter.inspect_state(vendor="openai", model="gpt-5")
+    assert after_error.ceiling_request_rate == pytest.approx(before_error.ceiling_request_rate)
+    assert after_error.ceiling_token_rate == pytest.approx(before_error.ceiling_token_rate)
+    assert after_error.ceiling_consecutive_at_max == 0
+
+
+@pytest.mark.asyncio
+async def test_record_result_keeps_core_state_when_category_update_fails(caplog) -> None:
+    limiter = AdaptiveRateSemaphore(store=FailSecondMutateStore())
+
+    with caplog.at_level(logging.WARNING):
+        await limiter.record_result(
+            vendor="openai",
+            model="gpt-5",
+            category="chat",
+            actual_tokens=180,
+            status_code=200,
+        )
+
+    state = await limiter.inspect_state(vendor="openai", model="gpt-5")
+    category_ema, category_count = await limiter.inspect_category_tokens(
+        vendor="openai",
+        model="gpt-5",
+        category="chat",
+    )
+
+    assert state.success_count == 1
+    assert state.request_rate == pytest.approx(1.25)
+    assert category_ema == 0.0
+    assert category_count == 0
+    assert any(
+        "category token update failed after core state commit" in record.message
+        for record in caplog.records
+    )
 
 
 # -- Issue fix: PrometheusTelemetrySink double-instantiation ----------------
