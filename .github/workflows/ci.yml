@@ -30,6 +30,12 @@ jobs:
       - name: Install package with dev dependencies
         run: python -m pip install -e ".[dev]"
 
+      - name: Run Ruff
+        run: ruff check .
+
+      - name: Run Pyright
+        run: pyright
+
       - name: Run tests
         run: python -m pytest
 

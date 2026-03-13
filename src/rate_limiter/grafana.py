@@ -13,11 +13,6 @@ from .rate_limiter import get_packaged_dashboard_json, get_packaged_dashboard_te
 
 DASHBOARD_FILENAME = "rate-limiter-observability-dashboard.json"
 DEFAULT_GRAFANA_TIMEOUT_SECONDS = 30.0
-_PLACEHOLDER_TO_ARG = {
-    "$ds_prometheus": "prometheus_uid",
-    "$ds_loki": "loki_uid",
-    "$ds_tempo": "tempo_uid",
-}
 
 
 def load_grafana_dashboard() -> dict[str, Any]:

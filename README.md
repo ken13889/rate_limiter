@@ -1,6 +1,8 @@
 # Adaptive Rate Limiter
 
-Adaptive Rate Limiter is a production-focused Python library for distributed API throttling. It learns provider limits from headers when they exist, falls back to AIMD discovery when they do not, and exposes optional telemetry without making observability dependencies mandatory.
+Adaptive Rate Limiter is a production-focused Python library for distributed API throttling. It learns provider limits from OpenAI-style and IETF RateLimit response headers when they exist, falls back to AIMD discovery when they do not, and exposes optional telemetry without making observability dependencies mandatory.
+
+The default runtime posture is conservative: invalid scope values raise immediately, and internal store errors fail closed unless you explicitly opt into fail-open behavior.
 
 ## Installation
 
@@ -29,6 +31,7 @@ from rate_limiter import AdaptiveRateSemaphore, InMemoryStateStore, ScopePolicy,
 async def main() -> None:
     limiter = AdaptiveRateSemaphore(
         store=InMemoryStateStore(),
+        fail_open_on_error=False,
         policies={
             "openai": VendorPolicy(
                 base=ScopePolicy(
@@ -63,6 +66,12 @@ asyncio.run(main())
 ```
 
 Telemetry is optional. If you do not pass a telemetry sink, the limiter uses a no-op sink and behaves exactly like a core-only rate limiter.
+
+## Operational Defaults
+
+- Scope validation is strict by default. Empty or non-string vendor and model values raise instead of being silently folded into a shared bucket.
+- Limiter state updates fail closed by default. Set `fail_open_on_error=True` only if bypassing throttling during backend failures is an explicit operational choice.
+- When you use `RedisStateStore`, distributed timestamps come from Redis `TIME`, which keeps limiter scheduling aligned to the Redis server clock instead of each application host.
 
 ## Optional Telemetry
 
@@ -115,12 +124,16 @@ If Loki or Tempo are not available, the import helper drops panels that still po
 
 Install dev dependencies and run the test suite:
 
-pip install .[dev]
-pytest
+python -m pip install -e .[dev]
+python -m pytest
+
+Use Python 3.11 or newer when running local validation.
 
 GitHub Actions runs the same validation before publish-oriented changes are merged:
 
 - editable install with dev dependencies
+- ruff check
+- pyright
 - pytest
 - source and wheel build via pyproject
 

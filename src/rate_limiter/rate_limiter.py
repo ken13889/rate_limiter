@@ -21,11 +21,12 @@ import os
 import random
 import re
 import time
+import weakref
 from importlib import metadata
 from importlib import resources
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import timezone
 from enum import Enum
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast, overload
@@ -95,9 +96,10 @@ DEFAULT_STALL_THRESHOLD_SECONDS = 60.0
 DEFAULT_CATEGORY_EMA_ALPHA = 0.3
 DEFAULT_HIGH_LOAD_WAIT_SECONDS = 2.0
 DEFAULT_HIGH_LOAD_COOLDOWN_SECONDS = 10.0
-DEFAULT_FAIL_OPEN_ON_ERROR = True
+DEFAULT_FAIL_OPEN_ON_ERROR = False
 DEFAULT_RAISE_ON_STALL_CANCEL = False
 DEFAULT_DEBUG_RAISE_ERRORS = False
+DEFAULT_STRICT_SCOPE_VALIDATION = True
 DEFAULT_WAIT_SECONDS_BUCKETS = (0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30)
 DEFAULT_TRACE_BASELINE_SAMPLE_RATE = 0.05
 DEFAULT_TRACE_SLOW_WAIT_SECONDS = 0.5
@@ -105,6 +107,7 @@ DEFAULT_TRACE_SLOW_WAIT_SECONDS = 0.5
 _LABEL_SANITIZE_RE = re.compile(r"[^a-z0-9._:-]+")
 _METRIC_NAME_RE = re.compile(r"[^a-zA-Z0-9_]+")
 _ENV_TELEMETRY_CACHE: dict[tuple[str, ...], LimiterTelemetrySink] = {}
+_PROM_METRICS_CACHE: dict[tuple[str, int, tuple[float, ...]], dict[str, Any]] = {}
 
 __all__ = [
     "AdaptiveRateSemaphore",
@@ -228,6 +231,7 @@ class HeaderSnapshot:
     token_remaining: float | None = None
     token_reset_seconds: float | None = None
     retry_after_seconds: float | None = None
+    retry_after_at: float | None = None
 
     @property
     def has_any_signal(self) -> bool:
@@ -241,6 +245,7 @@ class HeaderSnapshot:
                 self.token_remaining,
                 self.token_reset_seconds,
                 self.retry_after_seconds,
+                self.retry_after_at,
             )
         )
 
@@ -306,7 +311,7 @@ class LimiterTelemetrySink(Protocol):
         model: str,
         category: str | None,
         estimated_tokens: int,
-    ) -> None:
+    ) -> Awaitable[None] | None:
         """Called when ``acquire`` starts."""
 
     def on_acquire_granted(
@@ -317,7 +322,7 @@ class LimiterTelemetrySink(Protocol):
         category: str | None,
         estimated_tokens: int,
         wait_seconds: float,
-    ) -> None:
+    ) -> Awaitable[None] | None:
         """Called when ``acquire`` grants a slot."""
 
     def on_record_result(
@@ -331,13 +336,13 @@ class LimiterTelemetrySink(Protocol):
         is_rate_limited: bool,
         retry_after_seconds: float | None,
         source: str,
-    ) -> None:
+    ) -> Awaitable[None] | None:
         """Called after ``record_result`` updates limiter state."""
 
-    def on_high_load(self, event: LoadEvent) -> None:
+    def on_high_load(self, event: LoadEvent) -> Awaitable[None] | None:
         """Called when a high-load event is emitted."""
 
-    def on_stall(self, *, event: WaitEvent, action: StallAction) -> None:
+    def on_stall(self, *, event: WaitEvent, action: StallAction) -> Awaitable[None] | None:
         """Called whenever a stall hook is invoked."""
 
     def on_state_snapshot(
@@ -347,7 +352,7 @@ class LimiterTelemetrySink(Protocol):
         model: str,
         state: ScopeState,
         now: float,
-    ) -> None:
+    ) -> Awaitable[None] | None:
         """Called when limiter state is updated and available."""
 
 
@@ -424,8 +429,12 @@ class StateStore(Protocol):
         self,
         key: str,
         ttl_seconds: int,
-        mutator: Callable[[dict[str, str]], tuple[dict[str, str] | None, T]],
+        mutator: Callable[[dict[str, str], float], tuple[dict[str, str] | None, T]],
     ) -> T:
+        ...
+
+    async def current_time(self) -> float:
+        """Return the authoritative wall-clock time for persisted state."""
         ...
 
 
@@ -435,7 +444,7 @@ class InMemoryStateStore:
     def __init__(self) -> None:
         self._state: dict[str, dict[str, str]] = {}
         self._expiry: dict[str, float] = {}
-        self._locks: dict[str, asyncio.Lock] = {}
+        self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._meta_lock = asyncio.Lock()
 
     async def _lock_for(self, key: str) -> asyncio.Lock:
@@ -450,7 +459,7 @@ class InMemoryStateStore:
         self,
         key: str,
         ttl_seconds: int,
-        mutator: Callable[[dict[str, str]], tuple[dict[str, str] | None, T]],
+        mutator: Callable[[dict[str, str], float], tuple[dict[str, str] | None, T]],
     ) -> T:
         lock = await self._lock_for(key)
         async with lock:
@@ -461,11 +470,14 @@ class InMemoryStateStore:
                 self._expiry.pop(key, None)
 
             current = dict(self._state.get(key, {}))
-            new_mapping, result = mutator(current)
+            new_mapping, result = mutator(current, time.time())
             if new_mapping is not None:
                 self._state[key] = dict(new_mapping)
                 self._expiry[key] = now + ttl_seconds
             return result
+
+    async def current_time(self) -> float:
+        return time.time()
 
 
 class RedisStateStore:
@@ -496,14 +508,15 @@ class RedisStateStore:
         self,
         key: str,
         ttl_seconds: int,
-        mutator: Callable[[dict[str, str]], tuple[dict[str, str] | None, T]],
+        mutator: Callable[[dict[str, str], float], tuple[dict[str, str] | None, T]],
     ) -> T:
         for _ in range(self._watch_retry_limit):
             async with cast(Any, self._client).pipeline(transaction=True) as pipe:
                 try:
                     await pipe.watch(key)
                     current = cast(dict[str, str], await cast(Any, pipe).hgetall(key))
-                    new_mapping, result = mutator(dict(current))
+                    attempt_now = await self.current_time()
+                    new_mapping, result = mutator(dict(current), attempt_now)
                     if new_mapping is None:
                         await pipe.reset()
                         return result
@@ -518,6 +531,14 @@ class RedisStateStore:
                         continue
                     raise
         raise RuntimeError(f"high contention while mutating {key!r}")
+
+    async def current_time(self) -> float:
+        raw = await cast(Any, self._client).time()
+        if isinstance(raw, (list, tuple)) and len(raw) == 2:
+            seconds = float(raw[0])
+            microseconds = float(raw[1])
+            return seconds + (microseconds / 1_000_000.0)
+        raise RuntimeError(f"unexpected Redis TIME response: {raw!r}")
 
     async def aclose(self) -> None:
         await cast(Any, self._client).aclose()
@@ -545,6 +566,7 @@ class AdaptiveRateSemaphore:
         fail_open_on_error: bool = DEFAULT_FAIL_OPEN_ON_ERROR,
         raise_on_stall_cancel: bool = DEFAULT_RAISE_ON_STALL_CANCEL,
         debug_raise_errors: bool = DEFAULT_DEBUG_RAISE_ERRORS,
+        strict_scope_validation: bool = DEFAULT_STRICT_SCOPE_VALIDATION,
         stall_threshold_seconds: float = DEFAULT_STALL_THRESHOLD_SECONDS,
         category_ema_alpha: float = DEFAULT_CATEGORY_EMA_ALPHA,
         high_load_wait_seconds: float = DEFAULT_HIGH_LOAD_WAIT_SECONDS,
@@ -577,6 +599,7 @@ class AdaptiveRateSemaphore:
         self._telemetry = telemetry or NoopTelemetrySink()
         self._logger = logger or logging.getLogger("rate_limiter")
         self._debug_raise_errors = debug_raise_errors
+        self._strict_scope_validation = True if debug_raise_errors else strict_scope_validation
         self._fail_open_on_error = False if debug_raise_errors else fail_open_on_error
         self._raise_on_stall_cancel = True if debug_raise_errors else raise_on_stall_cancel
         self._stall_threshold_seconds = stall_threshold_seconds
@@ -624,8 +647,9 @@ class AdaptiveRateSemaphore:
         Returns the resolved *estimated_tokens* so the caller can pass it
         back to :meth:`record_result`.
 
-        By default the limiter is fail-open: internal errors are logged and
-        the call proceeds without raising to the caller.
+        By default the limiter is fail-closed: internal errors propagate to
+        the caller.  Set ``fail_open_on_error=True`` to log and proceed
+        instead.
         """
         vendor = self._coerce_required_scope_value("vendor", vendor)
         model = self._coerce_required_scope_value("model", model)
@@ -640,7 +664,7 @@ class AdaptiveRateSemaphore:
                     category=category,
                 )
 
-            start = self._now()
+            start = self._local_now()
             self._safe_telemetry_call(
                 self._telemetry.on_acquire_start,
                 vendor=vendor,
@@ -655,7 +679,7 @@ class AdaptiveRateSemaphore:
                     estimated_tokens=estimated_tokens,
                 )
                 if acquired:
-                    total_wait_seconds = max(0.0, self._now() - start)
+                    total_wait_seconds = max(0.0, self._local_now() - start)
                     self._safe_telemetry_call(
                         self._telemetry.on_acquire_granted,
                         vendor=vendor,
@@ -666,7 +690,7 @@ class AdaptiveRateSemaphore:
                     )
                     return estimated_tokens
 
-                elapsed = self._now() - start
+                elapsed = self._local_now() - start
 
                 event = WaitEvent(
                     vendor=vendor,
@@ -754,9 +778,9 @@ class AdaptiveRateSemaphore:
             policy = self._resolve_policy(vendor=vendor, model=model)
             key = self._state_key(vendor=vendor, model=model)
 
-            def mutate(raw: dict[str, str]) -> tuple[dict[str, str] | None, tuple[bool, float]]:
+            def mutate(raw: dict[str, str], attempt_now: float) -> tuple[dict[str, str] | None, tuple[bool, float]]:
+                now = self._local_now() if self._clock is not None else attempt_now
                 state = _load_state(raw, policy)
-                now = self._now()
                 wait_seconds = max(
                     0.0,
                     state.next_request_at - now,
@@ -810,8 +834,7 @@ class AdaptiveRateSemaphore:
 
         Callers usually invoke this only for results that matter to limiter
         adaptation (typically success and rate-limit outcomes). Non rate-limit
-        failures can be retried entirely within the job without reporting them
-        here.
+        failures and ambiguous outcomes are treated as neutral and do not increase learned rates.
         """
         vendor = self._coerce_required_scope_value("vendor", vendor)
         model = self._coerce_required_scope_value("model", model)
@@ -823,8 +846,12 @@ class AdaptiveRateSemaphore:
             policy = self._resolve_policy(vendor=vendor, model=model)
             key = self._state_key(vendor=vendor, model=model)
             snapshot = parse_rate_limit_headers(headers)
-            explore_with_headers = random.random() < policy.exploration_probability
             is_rate_limited = _is_rate_limit_event(
+                status_code=status_code,
+                snapshot=snapshot,
+                error_message=error_message,
+            )
+            is_success = _is_success_result(
                 status_code=status_code,
                 error_message=error_message,
             )
@@ -834,11 +861,12 @@ class AdaptiveRateSemaphore:
                 error_message=error_message,
             )
 
-            def mutate(raw: dict[str, str]) -> tuple[dict[str, str], ScopeState]:
+            def mutate(raw: dict[str, str], attempt_now: float) -> tuple[dict[str, str], ScopeState]:
+                now = self._local_now() if self._clock is not None else attempt_now
                 state = _load_state(raw, policy)
-                now = self._now()
                 eff_max_req = _effective_max_request_rate(state, policy)
                 eff_max_tok = _effective_max_token_rate(state, policy)
+                retry_after_seconds = _resolve_retry_after_seconds(snapshot=snapshot, now=now)
 
                 if snapshot.has_any_signal:
                     _apply_header_feedback(
@@ -860,50 +888,41 @@ class AdaptiveRateSemaphore:
                         policy.min_token_rate,
                         state.token_rate * policy.multiplicative_backoff,
                     )
-                    cooldown = snapshot.retry_after_seconds
+                    cooldown = retry_after_seconds
                     if cooldown is None:
                         cooldown = policy.default_cooldown_seconds
                     state.cooldown_until = max(state.cooldown_until, now + max(cooldown, 0.0))
-                elif not snapshot.has_any_signal:
+                elif is_success:
                     state.failure_count = max(state.failure_count - 1, 0)
                     state.success_count += 1
-                    if state.success_count <= policy.startup_successes:
-                        state.request_rate = min(
-                            eff_max_req,
-                            state.request_rate * policy.startup_multiplier,
-                        )
-                        state.token_rate = min(
-                            eff_max_tok,
-                            state.token_rate * policy.startup_multiplier,
-                        )
-                    else:
-                        state.request_rate = min(
-                            eff_max_req,
-                            state.request_rate + policy.request_additive_increase,
-                        )
-                        token_step = max(
-                            policy.token_additive_increase,
-                            float(estimated_tokens) * 0.03,
-                        )
-                        state.token_rate = min(eff_max_tok, state.token_rate + token_step)
-                else:
-                    state.failure_count = max(state.failure_count - 1, 0)
-                    state.success_count += 1
-
-                if (
-                    snapshot.has_any_signal
-                    and not is_rate_limited
-                    and explore_with_headers
-                    and _can_explore(snapshot=snapshot, estimated_tokens=estimated_tokens)
-                ):
-                    state.request_rate = min(
-                        eff_max_req,
-                        state.request_rate * policy.exploration_multiplier,
-                    )
-                    state.token_rate = min(
-                        eff_max_tok,
-                        state.token_rate * policy.exploration_multiplier,
-                    )
+                    if not snapshot.has_any_signal:
+                        if state.success_count <= policy.startup_successes:
+                            state.request_rate = min(
+                                eff_max_req,
+                                state.request_rate * policy.startup_multiplier,
+                            )
+                            state.token_rate = min(
+                                eff_max_tok,
+                                state.token_rate * policy.startup_multiplier,
+                            )
+                        else:
+                            request_step = _exploration_step(
+                                step=policy.request_additive_increase,
+                                policy=policy,
+                            )
+                            state.request_rate = min(
+                                eff_max_req,
+                                state.request_rate + request_step,
+                            )
+                            token_step = max(
+                                policy.token_additive_increase,
+                                float(estimated_tokens) * 0.03,
+                            )
+                            state.token_rate = min(
+                                eff_max_tok,
+                                state.token_rate
+                                + _exploration_step(step=token_step, policy=policy),
+                            )
 
                 _update_adaptive_ceiling(
                     state, policy, is_rate_limited=is_rate_limited, now=now,
@@ -913,6 +932,10 @@ class AdaptiveRateSemaphore:
                 return _dump_state(state), replace(state)
 
             state_after = await self._store.mutate(key, self._state_ttl_seconds, mutate)
+            retry_after_seconds = _resolve_retry_after_seconds(
+                snapshot=snapshot,
+                now=state_after.updated_at,
+            )
 
             self._safe_telemetry_call(
                 self._telemetry.on_record_result,
@@ -922,7 +945,7 @@ class AdaptiveRateSemaphore:
                 actual_tokens=actual_tokens,
                 status_code=status_code,
                 is_rate_limited=is_rate_limited,
-                retry_after_seconds=snapshot.retry_after_seconds,
+                retry_after_seconds=retry_after_seconds,
                 source=rate_limit_source,
             )
             self._safe_telemetry_call(
@@ -930,7 +953,7 @@ class AdaptiveRateSemaphore:
                 vendor=vendor,
                 model=model,
                 state=state_after,
-                now=self._now(),
+                now=state_after.updated_at,
             )
 
             if actual_tokens is not None and category is not None:
@@ -960,7 +983,7 @@ class AdaptiveRateSemaphore:
         key = self._state_key(vendor=vendor, model=model)
 
         try:
-            def mutate(raw: dict[str, str]) -> tuple[dict[str, str] | None, ScopeState]:
+            def mutate(raw: dict[str, str], _now: float) -> tuple[dict[str, str] | None, ScopeState]:
                 return None, _load_state(raw, policy)
 
             return await self._store.mutate(key, self._state_ttl_seconds, mutate)
@@ -1001,7 +1024,7 @@ class AdaptiveRateSemaphore:
         if value is None:
             if allow_none:
                 return None
-            if self._debug_raise_errors:
+            if self._strict_scope_validation:
                 raise ValueError(f"{name} must be a non-empty string")
             self._log_internal_error(
                 f"{name} is missing; using fallback 'unknown'",
@@ -1009,7 +1032,7 @@ class AdaptiveRateSemaphore:
             )
             return "unknown"
         if not isinstance(value, str):
-            if self._debug_raise_errors:
+            if self._strict_scope_validation:
                 raise TypeError(f"{name} must be a string")
             self._log_internal_error(
                 f"{name} is not a string; coercing to string",
@@ -1020,7 +1043,7 @@ class AdaptiveRateSemaphore:
         if not normalized:
             if allow_none:
                 return None
-            if self._debug_raise_errors:
+            if self._strict_scope_validation:
                 raise ValueError(f"{name} must be a non-empty string")
             self._log_internal_error(
                 f"{name} is empty; using fallback 'unknown'",
@@ -1105,18 +1128,22 @@ class AdaptiveRateSemaphore:
             exc,
         )
 
-    def _now(self) -> float:
+    def _local_now(self) -> float:
         if self._clock is not None:
             return self._clock()
-        # Wall-clock timestamps are shared across hosts and safe to persist.
         return time.time()
+
+    async def _shared_now(self) -> float:
+        if self._clock is not None:
+            return self._local_now()
+        return await self._store.current_time()
 
     async def _maybe_emit_high_load(self, wait_event: WaitEvent) -> None:
         if wait_event.wait_seconds < self._high_load_wait_seconds:
             return
 
         key = self._state_key(vendor=wait_event.vendor, model=wait_event.model)
-        now = self._now()
+        now = self._local_now()
         should_emit = True
         async with self._high_load_emit_lock:
             last_emitted_at = self._high_load_last_emitted_at.get(key)
@@ -1200,7 +1227,7 @@ class AdaptiveRateSemaphore:
                 vendor=vendor,
                 model=model,
                 state=state,
-                now=self._now(),
+                now=await self._shared_now(),
             )
             return state
         except Exception as exc:
@@ -1234,7 +1261,7 @@ class AdaptiveRateSemaphore:
         key = self._category_key(vendor=vendor, model=model, category=category)
 
         try:
-            def mutate(raw: dict[str, str]) -> tuple[dict[str, str] | None, int]:
+            def mutate(raw: dict[str, str], _now: float) -> tuple[dict[str, str] | None, int]:
                 ema = _to_float(raw.get("ema"), None)
                 if ema is None or ema <= 0:
                     return None, 0
@@ -1267,7 +1294,7 @@ class AdaptiveRateSemaphore:
         alpha = self._category_ema_alpha
 
         try:
-            def mutate(raw: dict[str, str]) -> tuple[dict[str, str], None]:
+            def mutate(raw: dict[str, str], _now: float) -> tuple[dict[str, str], None]:
                 count = _to_int(raw.get("count"), 0)
                 old_ema = _to_float(raw.get("ema"), None)
                 if old_ema is None or count == 0:
@@ -1308,6 +1335,7 @@ class AdaptiveRateSemaphore:
         try:
             def mutate(
                 raw: dict[str, str],
+                _now: float,
             ) -> tuple[dict[str, str] | None, tuple[float, int]]:
                 ema = _to_float(raw.get("ema"), 0.0)
                 count = _to_int(raw.get("count"), 0)
@@ -1525,6 +1553,7 @@ def _apply_header_feedback(
 ) -> None:
     max_req = _effective_max_request_rate(state, policy)
     max_tok = _effective_max_token_rate(state, policy)
+    retry_after_seconds = _resolve_retry_after_seconds(snapshot=snapshot, now=now)
     # Requests dimension
     if snapshot.request_remaining is not None and snapshot.request_reset_seconds is not None:
         reset = max(snapshot.request_reset_seconds, 0.001)
@@ -1571,8 +1600,8 @@ def _apply_header_feedback(
             max_rate=max_tok,
         )
 
-    if snapshot.retry_after_seconds is not None:
-        state.cooldown_until = max(state.cooldown_until, now + snapshot.retry_after_seconds)
+    if retry_after_seconds is not None:
+        state.cooldown_until = max(state.cooldown_until, now + retry_after_seconds)
 
 
 def _blend_rate(*, current: float, target: float, min_rate: float, max_rate: float) -> float:
@@ -1584,8 +1613,19 @@ def _blend_rate(*, current: float, target: float, min_rate: float, max_rate: flo
     return current * (1.0 - alpha) + clipped_target * alpha
 
 
-def _is_rate_limit_event(*, status_code: int | None, error_message: str | None) -> bool:
+def _is_rate_limit_event(
+    *,
+    status_code: int | None,
+    snapshot: HeaderSnapshot,
+    error_message: str | None,
+) -> bool:
     if status_code == 429:
+        return True
+    if _has_retry_after(snapshot):
+        return True
+    if snapshot.request_remaining is not None and snapshot.request_remaining <= 0:
+        return True
+    if snapshot.token_remaining is not None and snapshot.token_remaining <= 0:
         return True
     if not error_message:
         return False
@@ -1600,6 +1640,18 @@ def _is_rate_limit_event(*, status_code: int | None, error_message: str | None) 
     return any(needle in lowered for needle in needles)
 
 
+def _is_success_result(
+    *,
+    status_code: int | None,
+    error_message: str | None,
+) -> bool:
+    if error_message:
+        return False
+    if status_code is None:
+        return False
+    return 200 <= status_code < 300
+
+
 def _rate_limit_source(
     *,
     status_code: int | None,
@@ -1608,28 +1660,41 @@ def _rate_limit_source(
 ) -> str:
     if status_code == 429:
         return "status_429"
-    if snapshot.retry_after_seconds is not None and snapshot.retry_after_seconds > 0:
+    if _has_retry_after(snapshot):
         return "retry_after"
     if snapshot.request_remaining is not None and snapshot.request_remaining <= 0:
         return "header_requests_remaining_zero"
     if snapshot.token_remaining is not None and snapshot.token_remaining <= 0:
         return "header_tokens_remaining_zero"
-    if error_message and _is_rate_limit_event(status_code=status_code, error_message=error_message):
+    if error_message and _is_rate_limit_event(
+        status_code=status_code,
+        snapshot=snapshot,
+        error_message=error_message,
+    ):
         return "error_message"
     return "none"
 
 
-def _can_explore(*, snapshot: HeaderSnapshot, estimated_tokens: int) -> bool:
+def _has_retry_after(snapshot: HeaderSnapshot) -> bool:
     if snapshot.retry_after_seconds is not None and snapshot.retry_after_seconds > 0:
-        return False
-    if snapshot.request_remaining is not None and snapshot.request_remaining <= 1:
-        return False
-    if (
-        snapshot.token_remaining is not None
-        and snapshot.token_remaining <= float(max(estimated_tokens, 1))
-    ):
-        return False
-    return True
+        return True
+    return snapshot.retry_after_at is not None
+
+
+def _resolve_retry_after_seconds(*, snapshot: HeaderSnapshot, now: float) -> float | None:
+    if snapshot.retry_after_seconds is not None:
+        return max(snapshot.retry_after_seconds, 0.0)
+    if snapshot.retry_after_at is not None:
+        return max(snapshot.retry_after_at - now, 0.0)
+    return None
+
+
+def _exploration_step(*, step: float, policy: ScopePolicy) -> float:
+    if policy.exploration_probability <= 0:
+        return step
+    if random.random() >= policy.exploration_probability:
+        return step
+    return step * policy.exploration_multiplier
 
 
 _DURATION_TOKEN_RE = re.compile(r"([0-9]*\.?[0-9]+)(ms|s|m|h|d)")
@@ -1643,39 +1708,99 @@ _DURATION_MULTIPLIER = {
 
 
 def parse_rate_limit_headers(headers: Mapping[str, str] | None) -> HeaderSnapshot:
-    """Parse OpenAI-style rate-limit headers if present."""
+    """Parse rate-limit headers from response.
+
+    Recognises OpenAI-style ``x-ratelimit-*`` headers, IETF
+    ``ratelimit-limit`` / ``ratelimit-remaining`` / ``ratelimit-reset``
+    headers (draft-ietf-httpapi-ratelimit-headers), and the standard
+    ``retry-after`` header.  OpenAI-style headers take precedence when
+    both families are present.
+    """
 
     if not headers:
         return HeaderSnapshot()
 
     lowered = {str(key).strip().lower(): str(value).strip() for key, value in headers.items()}
+
+    # -- OpenAI-style headers (primary) --
+    request_limit = _to_float(lowered.get("x-ratelimit-limit-requests"), None)
+    request_remaining = _to_float(lowered.get("x-ratelimit-remaining-requests"), None)
+    request_reset_seconds = _parse_duration_seconds(lowered.get("x-ratelimit-reset-requests"))
+    token_limit = _to_float(lowered.get("x-ratelimit-limit-tokens"), None)
+    token_remaining = _to_float(lowered.get("x-ratelimit-remaining-tokens"), None)
+    token_reset_seconds = _parse_duration_seconds(lowered.get("x-ratelimit-reset-tokens"))
+
+    # -- IETF RateLimit headers (fallback for request dimension) --
+    if request_limit is None:
+        request_limit = _parse_ietf_numeric(lowered.get("ratelimit-limit"))
+    if request_remaining is None:
+        request_remaining = _parse_ietf_numeric(lowered.get("ratelimit-remaining"))
+    if request_reset_seconds is None:
+        request_reset_seconds = _parse_ietf_reset_seconds(lowered.get("ratelimit-reset"))
+
+    retry_after_seconds, retry_after_at = _parse_retry_after(lowered.get("retry-after"))
+
     return HeaderSnapshot(
-        request_limit=_to_float(lowered.get("x-ratelimit-limit-requests"), None),
-        request_remaining=_to_float(lowered.get("x-ratelimit-remaining-requests"), None),
-        request_reset_seconds=_parse_duration_seconds(lowered.get("x-ratelimit-reset-requests")),
-        token_limit=_to_float(lowered.get("x-ratelimit-limit-tokens"), None),
-        token_remaining=_to_float(lowered.get("x-ratelimit-remaining-tokens"), None),
-        token_reset_seconds=_parse_duration_seconds(lowered.get("x-ratelimit-reset-tokens")),
-        retry_after_seconds=_parse_retry_after(lowered.get("retry-after")),
+        request_limit=request_limit,
+        request_remaining=request_remaining,
+        request_reset_seconds=request_reset_seconds,
+        token_limit=token_limit,
+        token_remaining=token_remaining,
+        token_reset_seconds=token_reset_seconds,
+        retry_after_seconds=retry_after_seconds,
+        retry_after_at=retry_after_at,
     )
 
 
-def _parse_retry_after(value: str | None) -> float | None:
+def _parse_retry_after(value: str | None) -> tuple[float | None, float | None]:
     if value is None:
-        return None
+        return (None, None)
     direct = _to_float(value, None)
     if direct is not None:
-        return max(direct, 0.0)
+        return (max(direct, 0.0), None)
     try:
         dt = parsedate_to_datetime(value)
     except (TypeError, ValueError):
         dt = None
     if dt is None:
-        return None
+        return (None, None)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    seconds = (dt - datetime.now(tz=timezone.utc)).total_seconds()
-    return max(seconds, 0.0)
+    return (None, dt.timestamp())
+
+
+def _parse_ietf_numeric(value: str | None) -> float | None:
+    if value is None:
+        return None
+    numbers = _parse_ietf_numeric_items(value)
+    if not numbers:
+        return None
+    return numbers[0]
+
+
+def _parse_ietf_reset_seconds(value: str | None) -> float | None:
+    if value is None:
+        return None
+    direct = _parse_duration_seconds(value)
+    if direct is not None:
+        return direct
+    numbers = _parse_ietf_numeric_items(value)
+    if not numbers:
+        return None
+    return min(max(number, 0.0) for number in numbers)
+
+
+def _parse_ietf_numeric_items(value: str) -> list[float]:
+    values: list[float] = []
+    for item in value.split(","):
+        stripped = item.strip()
+        if not stripped:
+            continue
+        match = re.match(r"^([0-9]*\.?[0-9]+)", stripped)
+        if match is None:
+            continue
+        values.append(float(match.group(1)))
+    return values
 
 
 def _parse_duration_seconds(value: str | None) -> float | None:
@@ -1737,14 +1862,50 @@ def _to_int(value: str | None, default: int) -> int:
 class CompositeTelemetrySink:
     """Dispatch telemetry events to multiple sinks."""
 
-    def __init__(self, sinks: list[LimiterTelemetrySink] | tuple[LimiterTelemetrySink, ...]) -> None:
+    def __init__(
+        self,
+        sinks: list[LimiterTelemetrySink] | tuple[LimiterTelemetrySink, ...],
+        *,
+        logger: logging.Logger | None = None,
+    ) -> None:
         self._sinks = tuple(sinks)
+        self._logger = logger or logging.getLogger("rate_limiter.telemetry")
 
-    def _dispatch(self, method: str, /, *args: object, **kwargs: object) -> None:
+    def _dispatch(
+        self,
+        method: str,
+        /,
+        *args: object,
+        **kwargs: object,
+    ) -> Awaitable[None] | None:
+        pending: list[Awaitable[object]] = []
         for sink in self._sinks:
             try:
-                getattr(sink, method)(*args, **kwargs)
-            except Exception:
+                result = getattr(sink, method)(*args, **kwargs)
+                if inspect.isawaitable(result):
+                    pending.append(cast(Awaitable[object], result))
+            except Exception as exc:
+                self._logger.warning(
+                    "rate_limiter: telemetry sink %s.%s failed: %s: %s",
+                    type(sink).__name__,
+                    method,
+                    type(exc).__name__,
+                    exc,
+                )
+                continue
+        if not pending:
+            return None
+        return self._drain_pending(pending)
+
+    async def _drain_pending(self, pending: list[Awaitable[object]]) -> None:
+        results = await asyncio.gather(*pending, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                self._logger.warning(
+                    "rate_limiter: async telemetry sink failed: %s: %s",
+                    type(result).__name__,
+                    result,
+                )
                 continue
 
     def on_acquire_start(
@@ -1754,8 +1915,8 @@ class CompositeTelemetrySink:
         model: str,
         category: str | None,
         estimated_tokens: int,
-    ) -> None:
-        self._dispatch(
+    ) -> Awaitable[None] | None:
+        return self._dispatch(
             "on_acquire_start",
             vendor=vendor,
             model=model,
@@ -1771,8 +1932,8 @@ class CompositeTelemetrySink:
         category: str | None,
         estimated_tokens: int,
         wait_seconds: float,
-    ) -> None:
-        self._dispatch(
+    ) -> Awaitable[None] | None:
+        return self._dispatch(
             "on_acquire_granted",
             vendor=vendor,
             model=model,
@@ -1792,8 +1953,8 @@ class CompositeTelemetrySink:
         is_rate_limited: bool,
         retry_after_seconds: float | None,
         source: str,
-    ) -> None:
-        self._dispatch(
+    ) -> Awaitable[None] | None:
+        return self._dispatch(
             "on_record_result",
             vendor=vendor,
             model=model,
@@ -1805,11 +1966,132 @@ class CompositeTelemetrySink:
             source=source,
         )
 
+    def on_high_load(self, event: LoadEvent) -> Awaitable[None] | None:
+        return self._dispatch("on_high_load", event)
+
+    def on_stall(self, *, event: WaitEvent, action: StallAction) -> Awaitable[None] | None:
+        return self._dispatch("on_stall", event=event, action=action)
+
+    def on_state_snapshot(
+        self,
+        *,
+        vendor: str,
+        model: str,
+        state: ScopeState,
+        now: float,
+    ) -> Awaitable[None] | None:
+        return self._dispatch(
+            "on_state_snapshot",
+            vendor=vendor,
+            model=model,
+            state=state,
+            now=now,
+        )
+
+
+class _LoggerTelemetrySink:
+    """Logger-only sink layered on top of cached metrics sinks."""
+
+    def __init__(
+        self,
+        *,
+        logger: logging.Logger,
+        model_allowlist: set[str] | None = None,
+        model_fallback: str = "other",
+    ) -> None:
+        self._logger = logger
+        self._model_allowlist = (
+            {self._normalize_label(part) for part in model_allowlist}
+            if model_allowlist
+            else None
+        )
+        self._model_fallback = self._normalize_label(model_fallback) or "other"
+
+    def on_acquire_start(
+        self,
+        *,
+        vendor: str,
+        model: str,
+        category: str | None,
+        estimated_tokens: int,
+    ) -> None:
+        return None
+
+    def on_acquire_granted(
+        self,
+        *,
+        vendor: str,
+        model: str,
+        category: str | None,
+        estimated_tokens: int,
+        wait_seconds: float,
+    ) -> None:
+        return None
+
+    def on_record_result(
+        self,
+        *,
+        vendor: str,
+        model: str,
+        estimated_tokens: int,
+        actual_tokens: int | None,
+        status_code: int | None,
+        is_rate_limited: bool,
+        retry_after_seconds: float | None,
+        source: str,
+    ) -> None:
+        if not is_rate_limited:
+            return None
+        scope = self._scope(vendor=vendor, model=model)
+        self._log_loki_event(
+            level=logging.WARNING,
+            payload={
+                "event": "rate_limited",
+                "component": "adaptive_rate_limiter",
+                "vendor": scope["vendor"],
+                "model": scope["model"],
+                "estimated_tokens": int(max(estimated_tokens, 0)),
+                "actual_tokens": int(actual_tokens) if actual_tokens is not None else None,
+                "status_code": status_code,
+                "retry_after_seconds": retry_after_seconds,
+                "source": source,
+            },
+        )
+
     def on_high_load(self, event: LoadEvent) -> None:
-        self._dispatch("on_high_load", event)
+        scope = self._scope(vendor=event.vendor, model=event.model)
+        self._log_loki_event(
+            level=logging.WARNING,
+            payload={
+                "event": "high_load",
+                "component": "adaptive_rate_limiter",
+                "vendor": scope["vendor"],
+                "model": scope["model"],
+                "category": event.category,
+                "wait_seconds": event.wait_seconds,
+                "elapsed_seconds": event.elapsed_seconds,
+                "threshold_seconds": event.threshold_seconds,
+                "estimated_tokens": event.estimated_tokens,
+            },
+        )
 
     def on_stall(self, *, event: WaitEvent, action: StallAction) -> None:
-        self._dispatch("on_stall", event=event, action=action)
+        if action is not StallAction.CANCEL:
+            return None
+        scope = self._scope(vendor=event.vendor, model=event.model)
+        self._log_loki_event(
+            level=logging.ERROR,
+            payload={
+                "event": "stall_cancel",
+                "component": "adaptive_rate_limiter",
+                "vendor": scope["vendor"],
+                "model": scope["model"],
+                "category": event.category,
+                "wait_seconds": event.wait_seconds,
+                "elapsed_seconds": event.elapsed_seconds,
+                "estimated_tokens": event.estimated_tokens,
+            },
+        )
 
     def on_state_snapshot(
         self,
@@ -1819,13 +2101,25 @@ class CompositeTelemetrySink:
         state: ScopeState,
         now: float,
     ) -> None:
-        self._dispatch(
-            "on_state_snapshot",
-            vendor=vendor,
-            model=model,
-            state=state,
-            now=now,
-        )
+        return None
+
+    def _scope(self, *, vendor: str, model: str) -> dict[str, str]:
+        vendor_key = self._normalize_label(vendor)
+        model_key = self._normalize_label(model)
+        if self._model_allowlist is not None and model_key not in self._model_allowlist:
+            model_key = self._model_fallback
+        return {
+            "vendor": vendor_key,
+            "model": model_key,
+        }
+
+    def _normalize_label(self, value: str) -> str:
+        lowered = value.strip().lower()
+        normalized = _LABEL_SANITIZE_RE.sub("_", lowered)
+        return normalized.strip("_") or "unknown"
+
+    def _log_loki_event(self, *, level: int, payload: dict[str, object]) -> None:
+        self._logger.log(level, json.dumps(payload, sort_keys=True, separators=(",", ":")))
 
 
 class PrometheusTelemetrySink:
@@ -1873,6 +2167,26 @@ class PrometheusTelemetrySink:
         if trace_events and _OTEL_AVAILABLE:
             self._tracer = cast(Any, trace).get_tracer("rate_limiter.telemetry")
 
+        histogram_buckets = tuple(wait_seconds_buckets)
+        cache_key = (prefix, id(active_registry), histogram_buckets)
+        cached_metrics = _PROM_METRICS_CACHE.get(cache_key)
+        if cached_metrics is not None:
+            self._requests_total = cached_metrics["requests_total"]
+            self._grants_total = cached_metrics["grants_total"]
+            self._wait_seconds = cached_metrics["wait_seconds"]
+            self._tokens_estimated_total = cached_metrics["tokens_estimated_total"]
+            self._tokens_actual_total = cached_metrics["tokens_actual_total"]
+            self._results_total = cached_metrics["results_total"]
+            self._rate_limited_total = cached_metrics["rate_limited_total"]
+            self._high_load_total = cached_metrics["high_load_total"]
+            self._stall_total = cached_metrics["stall_total"]
+            self._learned_request_rate = cached_metrics["learned_request_rate"]
+            self._learned_token_rate = cached_metrics["learned_token_rate"]
+            self._cooldown_remaining_seconds = cached_metrics["cooldown_remaining_seconds"]
+            self._success_count = cached_metrics["success_count"]
+            self._failure_count = cached_metrics["failure_count"]
+            return
+
         labels = ("vendor", "model")
         counter_factory = cast(Callable[..., Any], _PrometheusCounterFactory)
         gauge_factory = cast(Callable[..., Any], _PrometheusGaugeFactory)
@@ -1893,7 +2207,7 @@ class PrometheusTelemetrySink:
             f"{prefix}_wait_seconds",
             "Acquire wait seconds.",
             labelnames=labels,
-            buckets=tuple(wait_seconds_buckets),
+            buckets=histogram_buckets,
             registry=active_registry,
         )
         self._tokens_estimated_total = counter_factory(
@@ -1962,6 +2276,22 @@ class PrometheusTelemetrySink:
             labelnames=labels,
             registry=active_registry,
         )
+        _PROM_METRICS_CACHE[cache_key] = {
+            "requests_total": self._requests_total,
+            "grants_total": self._grants_total,
+            "wait_seconds": self._wait_seconds,
+            "tokens_estimated_total": self._tokens_estimated_total,
+            "tokens_actual_total": self._tokens_actual_total,
+            "results_total": self._results_total,
+            "rate_limited_total": self._rate_limited_total,
+            "high_load_total": self._high_load_total,
+            "stall_total": self._stall_total,
+            "learned_request_rate": self._learned_request_rate,
+            "learned_token_rate": self._learned_token_rate,
+            "cooldown_remaining_seconds": self._cooldown_remaining_seconds,
+            "success_count": self._success_count,
+            "failure_count": self._failure_count,
+        }
 
     def on_acquire_start(
         self,
@@ -2180,7 +2510,7 @@ def combine_telemetry_sinks(*sinks: LimiterTelemetrySink | None) -> LimiterTelem
     active = [
         sink
         for sink in sinks
-        if sink is not None and not isinstance(sink, NoopTelemetrySink)
+        if sink is not None and type(sink) is not NoopTelemetrySink
     ]
     if not active:
         return NoopTelemetrySink()
@@ -2214,6 +2544,7 @@ def build_telemetry_from_env(
 
     namespace = (source.get("RL_TELEMETRY_NAMESPACE") or "rl").strip() or "rl"
     allowlist_raw = (source.get("RL_TELEMETRY_MODEL_ALLOWLIST") or "").strip()
+    model_allowlist = _parse_csv_set(allowlist_raw)
     fallback = (source.get("RL_TELEMETRY_MODEL_FALLBACK") or "other").strip() or "other"
     log_events = _as_bool(source.get("RL_TELEMETRY_LOG_EVENTS"), default=True)
     trace_events = _as_bool(source.get("RL_TELEMETRY_TRACE_EVENTS"), default=False)
@@ -2229,27 +2560,36 @@ def build_telemetry_from_env(
         namespace,
         allowlist_raw,
         fallback,
-        str(log_events),
         str(trace_events),
         str(trace_baseline_sample_rate),
         str(trace_slow_wait_seconds),
     )
     cached = _ENV_TELEMETRY_CACHE.get(cache_key)
-    if cached is not None:
+    if cached is None:
+        cached = PrometheusTelemetrySink(
+            namespace=namespace,
+            model_allowlist=model_allowlist,
+            model_fallback=fallback,
+            logger=None,
+            log_events=False,
+            trace_events=trace_events,
+            trace_baseline_sample_rate=trace_baseline_sample_rate,
+            trace_slow_wait_seconds=trace_slow_wait_seconds,
+        )
+        _ENV_TELEMETRY_CACHE[cache_key] = cached
+
+    if not log_events:
         return cached
 
-    sink = PrometheusTelemetrySink(
-        namespace=namespace,
-        model_allowlist=_parse_csv_set(allowlist_raw),
-        model_fallback=fallback,
-        logger=logger or logging.getLogger("rate_limiter.telemetry"),
-        log_events=log_events,
-        trace_events=trace_events,
-        trace_baseline_sample_rate=trace_baseline_sample_rate,
-        trace_slow_wait_seconds=trace_slow_wait_seconds,
+    active_logger = logger or logging.getLogger("rate_limiter.telemetry")
+    return combine_telemetry_sinks(
+        cached,
+        _LoggerTelemetrySink(
+            logger=active_logger,
+            model_allowlist=model_allowlist,
+            model_fallback=fallback,
+        ),
     )
-    _ENV_TELEMETRY_CACHE[cache_key] = sink
-    return sink
 
 
 def get_package_version() -> str:
