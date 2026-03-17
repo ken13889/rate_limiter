@@ -1,10 +1,10 @@
 """Distributed adaptive API rate limiter.
 
-This module provides a semaphore-like async limiter that can:
-1) learn limits from response headers when available (OpenAI style), and
-2) discover safe throughput with AIMD-style feedback when headers are absent
-   (Gemini style), and
-3) surface high-load signals via hooks when scopes are saturated.
+This module provides a semaphore-like async limiter that:
+1) learns vendor-wide limits from response headers when available,
+2) discovers safe throughput with AIMD-style feedback when headers are absent,
+3) infers tighter per-model caps only from fresh cross-model evidence, and
+4) surfaces high-load signals via hooks when request paths are saturated.
 
 The limiter only decides when a job may start. It does not execute calls,
 retry calls, or handle business logic.
@@ -96,6 +96,9 @@ DEFAULT_STALL_THRESHOLD_SECONDS = 60.0
 DEFAULT_CATEGORY_EMA_ALPHA = 0.3
 DEFAULT_HIGH_LOAD_WAIT_SECONDS = 2.0
 DEFAULT_HIGH_LOAD_COOLDOWN_SECONDS = 10.0
+DEFAULT_MODEL_INFERENCE_WINDOW_SECONDS = 30.0
+DEFAULT_MODEL_CAP_STALE_AFTER_SECONDS = 180.0
+DEFAULT_MODEL_STATE_RETENTION_SECONDS = 6 * 3600
 DEFAULT_FAIL_OPEN_ON_ERROR = False
 DEFAULT_RAISE_ON_STALL_CANCEL = False
 DEFAULT_DEBUG_RAISE_ERRORS = False
@@ -133,7 +136,7 @@ __all__ = [
 
 @dataclass(frozen=True, slots=True)
 class ScopePolicy:
-    """Policy used by one vendor/model scope."""
+    """Policy used by one adaptive throttle scope."""
 
     initial_request_rate: float = DEFAULT_INITIAL_REQUEST_RATE
     max_request_rate: float = DEFAULT_MAX_REQUEST_RATE
@@ -252,7 +255,7 @@ class HeaderSnapshot:
 
 @dataclass(slots=True)
 class ScopeState:
-    """Runtime state for one vendor/model scope."""
+    """Runtime state for one throttle scope."""
 
     request_rate: float
     token_rate: float
@@ -267,6 +270,25 @@ class ScopeState:
     ceiling_token_rate: float = 0.0
     ceiling_consecutive_at_max: int = 0
     ceiling_last_adjusted_at: float = 0.0
+
+
+@dataclass(slots=True)
+class ModelLimitState:
+    """Runtime state for an inferred model-specific cap below the vendor cap."""
+
+    active: bool = False
+    request_rate: float = 0.0
+    token_rate: float = 0.0
+    next_request_at: float = 0.0
+    next_token_at: float = 0.0
+    cooldown_until: float = 0.0
+    success_count: int = 0
+    failure_count: int = 0
+    updated_at: float = 0.0
+    evidence_count: int = 0
+    last_evidence_at: float = 0.0
+    last_success_at: float = 0.0
+    last_rate_limit_at: float = 0.0
 
 
 class StallAction(Enum):
@@ -545,7 +567,7 @@ class RedisStateStore:
 
 
 class AdaptiveRateSemaphore:
-    """Distributed adaptive limiter keyed by vendor and model."""
+    """Distributed adaptive limiter with vendor-wide and inferred model caps."""
 
     def __init__(
         self,
@@ -571,6 +593,9 @@ class AdaptiveRateSemaphore:
         category_ema_alpha: float = DEFAULT_CATEGORY_EMA_ALPHA,
         high_load_wait_seconds: float = DEFAULT_HIGH_LOAD_WAIT_SECONDS,
         high_load_cooldown_seconds: float = DEFAULT_HIGH_LOAD_COOLDOWN_SECONDS,
+        model_inference_window_seconds: float = DEFAULT_MODEL_INFERENCE_WINDOW_SECONDS,
+        model_cap_stale_after_seconds: float = DEFAULT_MODEL_CAP_STALE_AFTER_SECONDS,
+        model_state_retention_seconds: float = DEFAULT_MODEL_STATE_RETENTION_SECONDS,
     ) -> None:
         if state_ttl_seconds <= 0:
             raise ValueError("state_ttl_seconds must be > 0")
@@ -584,6 +609,12 @@ class AdaptiveRateSemaphore:
             raise ValueError("high_load_wait_seconds must be > 0")
         if high_load_cooldown_seconds < 0:
             raise ValueError("high_load_cooldown_seconds must be >= 0")
+        if model_inference_window_seconds <= 0:
+            raise ValueError("model_inference_window_seconds must be > 0")
+        if model_cap_stale_after_seconds <= 0:
+            raise ValueError("model_cap_stale_after_seconds must be > 0")
+        if model_state_retention_seconds <= 0:
+            raise ValueError("model_state_retention_seconds must be > 0")
 
         self._store = store
         self._default_policy = default_policy or ScopePolicy()
@@ -606,6 +637,9 @@ class AdaptiveRateSemaphore:
         self._category_ema_alpha = category_ema_alpha
         self._high_load_wait_seconds = high_load_wait_seconds
         self._high_load_cooldown_seconds = high_load_cooldown_seconds
+        self._model_inference_window_seconds = model_inference_window_seconds
+        self._model_cap_stale_after_seconds = model_cap_stale_after_seconds
+        self._model_state_retention_seconds = model_state_retention_seconds
         self._high_load_last_emitted_at: dict[str, float] = {}
         self._high_load_emit_lock = asyncio.Lock()
         self._background_tasks: set[asyncio.Task[object]] = set()
@@ -775,32 +809,53 @@ class AdaptiveRateSemaphore:
         estimated_tokens = self._coerce_required_tokens(estimated_tokens, "estimated_tokens")
 
         try:
-            policy = self._resolve_policy(vendor=vendor, model=model)
-            key = self._state_key(vendor=vendor, model=model)
+            vendor_policy = self._resolve_vendor_policy(vendor=vendor)
+            model_policy = self._resolve_policy(vendor=vendor, model=model)
+            key = self._vendor_state_key(vendor=vendor)
+            model_key = _sanitize_scope_part(model)
 
             def mutate(raw: dict[str, str], attempt_now: float) -> tuple[dict[str, str] | None, tuple[bool, float]]:
                 now = self._local_now() if self._clock is not None else attempt_now
-                state = _load_state(raw, policy)
+                vendor_state = _load_state(raw, vendor_policy)
+                _clamp_state(vendor_state, vendor_policy)
+                models = _load_model_limit_states(raw)
+                model_state = models.get(model_key, ModelLimitState())
+                self._refresh_model_limit_state(
+                    state=model_state,
+                    policy=model_policy,
+                    now=now,
+                )
                 wait_seconds = max(
-                    0.0,
-                    state.next_request_at - now,
-                    state.next_token_at - now,
-                    state.cooldown_until - now,
+                    _scope_wait_seconds(vendor_state, now=now),
+                    self._model_wait_seconds(model_state, now=now),
                 )
                 if wait_seconds > 0:
                     return None, (False, wait_seconds)
 
-                request_rate = max(state.request_rate, policy.min_request_rate)
-                token_rate = max(state.token_rate, policy.min_token_rate)
-                request_interval = 1.0 / request_rate
-                token_interval = (
-                    float(estimated_tokens) / token_rate if estimated_tokens > 0 else 0.0
+                _reserve_scope(
+                    vendor_state,
+                    request_rate=max(vendor_state.request_rate, vendor_policy.min_request_rate),
+                    token_rate=max(vendor_state.token_rate, vendor_policy.min_token_rate),
+                    now=now,
+                    estimated_tokens=estimated_tokens,
                 )
-
-                state.next_request_at = max(now, state.next_request_at) + request_interval
-                state.next_token_at = max(now, state.next_token_at) + token_interval
-                state.updated_at = now
-                return _dump_state(state), (True, 0.0)
+                if model_state.active:
+                    _reserve_scope(
+                        model_state,
+                        request_rate=max(model_state.request_rate, model_policy.min_request_rate),
+                        token_rate=max(model_state.token_rate, model_policy.min_token_rate),
+                        now=now,
+                        estimated_tokens=estimated_tokens,
+                    )
+                    _clamp_model_limit_state(model_state, model_policy)
+                self._store_model_limit_state(
+                    models=models,
+                    model_key=model_key,
+                    state=model_state,
+                    now=now,
+                )
+                self._prune_model_limit_states(models=models, now=now)
+                return _dump_hierarchy_state(vendor_state, models), (True, 0.0)
 
             return await self._store.mutate(key, self._state_ttl_seconds, mutate)
         except Exception as exc:
@@ -843,8 +898,9 @@ class AdaptiveRateSemaphore:
         actual_tokens = self._coerce_tokens(actual_tokens, "actual_tokens", allow_none=True)
 
         try:
-            policy = self._resolve_policy(vendor=vendor, model=model)
-            key = self._state_key(vendor=vendor, model=model)
+            vendor_policy = self._resolve_vendor_policy(vendor=vendor)
+            model_policy = self._resolve_policy(vendor=vendor, model=model)
+            key = self._vendor_state_key(vendor=vendor)
             snapshot = parse_rate_limit_headers(headers)
             is_rate_limited = _is_rate_limit_event(
                 status_code=status_code,
@@ -860,80 +916,121 @@ class AdaptiveRateSemaphore:
                 snapshot=snapshot,
                 error_message=error_message,
             )
+            model_key = _sanitize_scope_part(model)
 
             def mutate(raw: dict[str, str], attempt_now: float) -> tuple[dict[str, str], ScopeState]:
                 now = self._local_now() if self._clock is not None else attempt_now
-                state = _load_state(raw, policy)
-                eff_max_req = _effective_max_request_rate(state, policy)
-                eff_max_tok = _effective_max_token_rate(state, policy)
+                vendor_state = _load_state(raw, vendor_policy)
+                _clamp_state(vendor_state, vendor_policy)
+                models = _load_model_limit_states(raw)
+                model_state = models.get(model_key, ModelLimitState())
+                self._refresh_model_limit_state(
+                    state=model_state,
+                    policy=model_policy,
+                    now=now,
+                )
                 retry_after_seconds = _resolve_retry_after_seconds(snapshot=snapshot, now=now)
+                has_recent_peer_success = self._has_recent_peer_success(
+                    models=models,
+                    model_key=model_key,
+                    now=now,
+                )
+                vendor_backoff = bool(is_rate_limited and not has_recent_peer_success)
+                model_backoff = bool(is_rate_limited and has_recent_peer_success)
 
                 if snapshot.has_any_signal:
                     _apply_header_feedback(
-                        state=state,
-                        policy=policy,
+                        state=vendor_state,
+                        policy=vendor_policy,
                         snapshot=snapshot,
+                        now=now,
+                        estimated_tokens=estimated_tokens,
+                        adjust_rates=is_success or vendor_backoff,
+                    )
+
+                if vendor_backoff:
+                    _apply_rate_limit_backoff(
+                        vendor_state,
+                        vendor_policy,
+                        now=now,
+                        cooldown_seconds=retry_after_seconds,
+                    )
+                elif is_success:
+                    if snapshot.has_any_signal:
+                        vendor_state.failure_count = max(vendor_state.failure_count - 1, 0)
+                        vendor_state.success_count += 1
+                    else:
+                        _apply_success_growth(
+                            vendor_state,
+                            vendor_policy,
+                            now=now,
+                            estimated_tokens=estimated_tokens,
+                            max_request_rate=_effective_max_request_rate(vendor_state, vendor_policy),
+                            max_token_rate=_effective_max_token_rate(vendor_state, vendor_policy),
+                        )
+
+                _update_adaptive_ceiling(
+                    vendor_state,
+                    vendor_policy,
+                    is_rate_limited=vendor_backoff,
+                    is_success=is_success,
+                    now=now,
+                )
+                _clamp_state(vendor_state, vendor_policy)
+                vendor_state.updated_at = now
+
+                if is_rate_limited:
+                    model_state.last_rate_limit_at = now
+                elif is_success:
+                    model_state.last_success_at = now
+
+                if model_backoff:
+                    self._apply_model_limit_evidence(
+                        state=model_state,
+                        policy=model_policy,
+                        vendor_state=vendor_state,
+                        now=now,
+                        cooldown_seconds=retry_after_seconds,
+                    )
+                elif is_success and self._allow_model_limit_recovery(
+                    models=models,
+                    model_key=model_key,
+                    state=model_state,
+                    now=now,
+                ):
+                    self._recover_model_limit_state(
+                        state=model_state,
+                        policy=model_policy,
                         now=now,
                         estimated_tokens=estimated_tokens,
                     )
 
-                if is_rate_limited:
-                    state.failure_count += 1
-                    state.success_count = 0
-                    state.request_rate = max(
-                        policy.min_request_rate,
-                        state.request_rate * policy.multiplicative_backoff,
+                if is_success:
+                    self._apply_peer_model_limit_evidence(
+                        vendor=vendor,
+                        models=models,
+                        successful_model_key=model_key,
+                        vendor_state=vendor_state,
+                        now=now,
+                        cooldown_seconds=retry_after_seconds,
                     )
-                    state.token_rate = max(
-                        policy.min_token_rate,
-                        state.token_rate * policy.multiplicative_backoff,
-                    )
-                    cooldown = retry_after_seconds
-                    if cooldown is None:
-                        cooldown = policy.default_cooldown_seconds
-                    state.cooldown_until = max(state.cooldown_until, now + max(cooldown, 0.0))
-                elif is_success:
-                    state.failure_count = max(state.failure_count - 1, 0)
-                    state.success_count += 1
-                    if not snapshot.has_any_signal:
-                        if state.success_count <= policy.startup_successes:
-                            state.request_rate = min(
-                                eff_max_req,
-                                state.request_rate * policy.startup_multiplier,
-                            )
-                            state.token_rate = min(
-                                eff_max_tok,
-                                state.token_rate * policy.startup_multiplier,
-                            )
-                        else:
-                            request_step = _exploration_step(
-                                step=policy.request_additive_increase,
-                                policy=policy,
-                            )
-                            state.request_rate = min(
-                                eff_max_req,
-                                state.request_rate + request_step,
-                            )
-                            token_step = max(
-                                policy.token_additive_increase,
-                                float(estimated_tokens) * 0.03,
-                            )
-                            state.token_rate = min(
-                                eff_max_tok,
-                                state.token_rate
-                                + _exploration_step(step=token_step, policy=policy),
-                            )
 
-                _update_adaptive_ceiling(
-                    state,
-                    policy,
-                    is_rate_limited=is_rate_limited,
-                    is_success=is_success,
+                self._refresh_model_limit_state(
+                    state=model_state,
+                    policy=model_policy,
                     now=now,
                 )
-                _clamp_state(state, policy)
-                state.updated_at = now
-                return _dump_state(state), replace(state)
+                self._store_model_limit_state(
+                    models=models,
+                    model_key=model_key,
+                    state=model_state,
+                    now=now,
+                )
+                self._prune_model_limit_states(models=models, now=now)
+                return _dump_hierarchy_state(vendor_state, models), self._compose_scope_state(
+                    vendor_state=vendor_state,
+                    model_state=model_state,
+                )
 
             state_after = await self._store.mutate(key, self._state_ttl_seconds, mutate)
             retry_after_seconds = _resolve_retry_after_seconds(
@@ -990,16 +1087,30 @@ class AdaptiveRateSemaphore:
             raise
 
     async def inspect_state(self, *, vendor: str, model: str) -> ScopeState:
-        """Read current state for diagnostics/testing."""
+        """Read the effective hierarchical state for one request path."""
 
         vendor = self._coerce_required_scope_value("vendor", vendor)
         model = self._coerce_required_scope_value("model", model)
-        policy = self._resolve_policy(vendor=vendor, model=model)
-        key = self._state_key(vendor=vendor, model=model)
+        vendor_policy = self._resolve_vendor_policy(vendor=vendor)
+        model_policy = self._resolve_policy(vendor=vendor, model=model)
+        key = self._vendor_state_key(vendor=vendor)
+        model_key = _sanitize_scope_part(model)
 
         try:
             def mutate(raw: dict[str, str], _now: float) -> tuple[dict[str, str] | None, ScopeState]:
-                return None, _load_state(raw, policy)
+                now = self._local_now() if self._clock is not None else _now
+                vendor_state = _load_state(raw, vendor_policy)
+                _clamp_state(vendor_state, vendor_policy)
+                model_state = _load_model_limit_states(raw).get(model_key, ModelLimitState())
+                self._refresh_model_limit_state(
+                    state=model_state,
+                    policy=model_policy,
+                    now=now,
+                )
+                return None, self._compose_scope_state(
+                    vendor_state=vendor_state,
+                    model_state=model_state,
+                )
 
             return await self._store.mutate(key, self._state_ttl_seconds, mutate)
         except Exception as exc:
@@ -1011,23 +1122,299 @@ class AdaptiveRateSemaphore:
                     model=model,
                 )
                 return ScopeState(
+                    request_rate=vendor_policy.initial_request_rate,
+                    token_rate=vendor_policy.initial_token_rate,
+                )
+            raise
+
+    async def inspect_vendor_state(self, *, vendor: str) -> ScopeState:
+        """Read the shared vendor-wide state for diagnostics/testing."""
+
+        vendor = self._coerce_required_scope_value("vendor", vendor)
+        policy = self._resolve_vendor_policy(vendor=vendor)
+        key = self._vendor_state_key(vendor=vendor)
+
+        try:
+            def mutate(raw: dict[str, str], _now: float) -> tuple[dict[str, str] | None, ScopeState]:
+                state = _load_state(raw, policy)
+                _clamp_state(state, policy)
+                return None, replace(state)
+
+            return await self._store.mutate(key, self._state_ttl_seconds, mutate)
+        except Exception as exc:
+            if self._fail_open_on_error:
+                self._log_internal_error(
+                    "inspect_vendor_state failed; returning default state",
+                    exc,
+                    vendor=vendor,
+                    model="*",
+                )
+                return ScopeState(
                     request_rate=policy.initial_request_rate,
                     token_rate=policy.initial_token_rate,
                 )
             raise
 
+    def _model_wait_seconds(self, state: ModelLimitState, *, now: float) -> float:
+        if not state.active:
+            return 0.0
+        return _scope_wait_seconds(state, now=now)
+
+    def _compose_scope_state(
+        self,
+        *,
+        vendor_state: ScopeState,
+        model_state: ModelLimitState,
+    ) -> ScopeState:
+        if not model_state.active:
+            return replace(vendor_state)
+        return ScopeState(
+            request_rate=min(vendor_state.request_rate, model_state.request_rate),
+            token_rate=min(vendor_state.token_rate, model_state.token_rate),
+            next_request_at=max(vendor_state.next_request_at, model_state.next_request_at),
+            next_token_at=max(vendor_state.next_token_at, model_state.next_token_at),
+            cooldown_until=max(vendor_state.cooldown_until, model_state.cooldown_until),
+            success_count=model_state.success_count,
+            failure_count=model_state.failure_count,
+            updated_at=max(vendor_state.updated_at, model_state.updated_at),
+            ceiling_request_rate=vendor_state.ceiling_request_rate,
+            ceiling_token_rate=vendor_state.ceiling_token_rate,
+            ceiling_consecutive_at_max=vendor_state.ceiling_consecutive_at_max,
+            ceiling_last_adjusted_at=vendor_state.ceiling_last_adjusted_at,
+        )
+
+    def _refresh_model_limit_state(
+        self,
+        *,
+        state: ModelLimitState,
+        policy: ScopePolicy,
+        now: float,
+    ) -> None:
+        if (
+            state.active
+            and state.last_evidence_at > 0
+            and now > 0
+            and now - state.last_evidence_at >= self._model_cap_stale_after_seconds
+            and now >= state.cooldown_until
+        ):
+            _deactivate_model_limit_state(state)
+        _clamp_model_limit_state(state, policy)
+
+    def _store_model_limit_state(
+        self,
+        *,
+        models: dict[str, ModelLimitState],
+        model_key: str,
+        state: ModelLimitState,
+        now: float,
+    ) -> None:
+        state.updated_at = max(state.updated_at, now)
+        if self._should_persist_model_limit_state(state):
+            models[model_key] = state
+            return
+        models.pop(model_key, None)
+
+    def _should_persist_model_limit_state(self, state: ModelLimitState) -> bool:
+        return any(
+            (
+                state.active,
+                state.last_success_at > 0,
+                state.last_rate_limit_at > 0,
+                state.evidence_count > 0,
+            )
+        )
+
+    def _prune_model_limit_states(
+        self,
+        *,
+        models: dict[str, ModelLimitState],
+        now: float,
+    ) -> None:
+        if not models:
+            return
+        cutoff = now - self._model_state_retention_seconds
+        to_delete: list[str] = []
+        for model_key, state in models.items():
+            last_observed_at = max(
+                state.updated_at,
+                state.last_success_at,
+                state.last_rate_limit_at,
+                state.last_evidence_at,
+            )
+            if state.active:
+                continue
+            if last_observed_at <= 0:
+                to_delete.append(model_key)
+                continue
+            if last_observed_at < cutoff:
+                to_delete.append(model_key)
+        for model_key in to_delete:
+            models.pop(model_key, None)
+
+    def _has_recent_peer_success(
+        self,
+        *,
+        models: Mapping[str, ModelLimitState],
+        model_key: str,
+        now: float,
+    ) -> bool:
+        cutoff = now - self._model_inference_window_seconds
+        for peer_key, peer_state in models.items():
+            if peer_key == model_key:
+                continue
+            if peer_state.last_success_at <= 0 or peer_state.last_success_at <= cutoff:
+                continue
+            if (
+                peer_state.last_rate_limit_at > 0
+                and peer_state.last_rate_limit_at >= peer_state.last_success_at
+            ):
+                continue
+            return True
+        return False
+
+    def _has_recent_peer_activity(
+        self,
+        *,
+        models: Mapping[str, ModelLimitState],
+        model_key: str,
+        now: float,
+    ) -> bool:
+        cutoff = now - self._model_inference_window_seconds
+        for peer_key, peer_state in models.items():
+            if peer_key == model_key:
+                continue
+            last_peer_activity = max(
+                peer_state.last_success_at,
+                peer_state.last_rate_limit_at,
+            )
+            if last_peer_activity > 0 and last_peer_activity > cutoff:
+                return True
+        return False
+
+    def _allow_model_limit_recovery(
+        self,
+        *,
+        models: Mapping[str, ModelLimitState],
+        model_key: str,
+        state: ModelLimitState,
+        now: float,
+    ) -> bool:
+        if not state.active:
+            return False
+        cutoff = now - self._model_inference_window_seconds
+        if max(state.last_rate_limit_at, state.last_evidence_at) > cutoff:
+            return True
+        return self._has_recent_peer_activity(models=models, model_key=model_key, now=now)
+
+    def _apply_model_limit_evidence(
+        self,
+        *,
+        state: ModelLimitState,
+        policy: ScopePolicy,
+        vendor_state: ScopeState,
+        now: float,
+        cooldown_seconds: float | None,
+    ) -> None:
+        if not state.active:
+            state.active = True
+            state.request_rate = min(
+                policy.max_request_rate,
+                max(
+                    policy.min_request_rate,
+                    vendor_state.request_rate,
+                ),
+            )
+            state.token_rate = min(
+                policy.max_token_rate,
+                max(
+                    policy.min_token_rate,
+                    vendor_state.token_rate,
+                ),
+            )
+        _apply_rate_limit_backoff(
+            state,
+            policy,
+            now=now,
+            cooldown_seconds=cooldown_seconds,
+        )
+        state.evidence_count += 1
+        state.last_evidence_at = now
+        state.updated_at = now
+        _clamp_model_limit_state(state, policy)
+
+    def _recover_model_limit_state(
+        self,
+        *,
+        state: ModelLimitState,
+        policy: ScopePolicy,
+        now: float,
+        estimated_tokens: int,
+    ) -> None:
+        if not state.active:
+            return
+        _apply_success_growth(
+            state,
+            policy,
+            now=now,
+            estimated_tokens=estimated_tokens,
+            max_request_rate=policy.max_request_rate,
+            max_token_rate=policy.max_token_rate,
+        )
+        _clamp_model_limit_state(state, policy)
+
+    def _apply_peer_model_limit_evidence(
+        self,
+        *,
+        vendor: str,
+        models: dict[str, ModelLimitState],
+        successful_model_key: str,
+        vendor_state: ScopeState,
+        now: float,
+        cooldown_seconds: float | None,
+    ) -> None:
+        cutoff = now - self._model_inference_window_seconds
+        for peer_key, peer_state in models.items():
+            if peer_key == successful_model_key:
+                continue
+            if peer_state.last_rate_limit_at <= 0 or peer_state.last_rate_limit_at <= cutoff:
+                continue
+            if peer_state.last_success_at > peer_state.last_rate_limit_at:
+                continue
+            if peer_state.last_evidence_at >= peer_state.last_rate_limit_at:
+                continue
+            peer_policy = self._resolve_policy(vendor=vendor, model=peer_key)
+            self._refresh_model_limit_state(
+                state=peer_state,
+                policy=peer_policy,
+                now=now,
+            )
+            self._apply_model_limit_evidence(
+                state=peer_state,
+                policy=peer_policy,
+                vendor_state=vendor_state,
+                now=now,
+                cooldown_seconds=cooldown_seconds,
+            )
+            models[peer_key] = peer_state
+
+    def _resolve_vendor_policy(self, *, vendor: str) -> ScopePolicy:
+        vendor_key = _sanitize_scope_part(vendor)
+        vendor_policy = self._policies.get(vendor_key)
+        if vendor_policy is None:
+            return self._default_policy
+        return vendor_policy.base
+
     def _resolve_policy(self, *, vendor: str, model: str) -> ScopePolicy:
-        vendor_key = vendor.strip().lower()
-        model_key = model.strip().lower()
+        vendor_key = _sanitize_scope_part(vendor)
+        model_key = _sanitize_scope_part(model)
         vendor_policy = self._policies.get(vendor_key)
         if vendor_policy is None:
             return self._default_policy
         return vendor_policy.model_overrides.get(model_key, vendor_policy.base)
 
-    def _state_key(self, *, vendor: str, model: str) -> str:
+    def _vendor_state_key(self, *, vendor: str) -> str:
         vendor_key = _sanitize_scope_part(vendor)
-        model_key = _sanitize_scope_part(model)
-        return f"{self._namespace}:{vendor_key}:{model_key}"
+        return f"{self._namespace}:vendor:{vendor_key}"
 
     def _coerce_scope_value(
         self,
@@ -1157,7 +1544,10 @@ class AdaptiveRateSemaphore:
         if wait_event.wait_seconds < self._high_load_wait_seconds:
             return
 
-        key = self._state_key(vendor=wait_event.vendor, model=wait_event.model)
+        key = (
+            f"{self._namespace}:event:{_sanitize_scope_part(wait_event.vendor)}:"
+            f"{_sanitize_scope_part(wait_event.model)}"
+        )
         now = self._local_now()
         should_emit = True
         async with self._high_load_emit_lock:
@@ -1385,10 +1775,10 @@ def _normalize_policies(policies: Mapping[str, VendorPolicy]) -> dict[str, Vendo
     normalized: dict[str, VendorPolicy] = {}
     for vendor, vendor_policy in policies.items():
         normalized_overrides = {
-            model_name.strip().lower(): override
+            _sanitize_scope_part(model_name): override
             for model_name, override in vendor_policy.model_overrides.items()
         }
-        normalized[vendor.strip().lower()] = VendorPolicy(
+        normalized[_sanitize_scope_part(vendor)] = VendorPolicy(
             base=vendor_policy.base,
             model_overrides=normalized_overrides,
         )
@@ -1432,6 +1822,66 @@ def _dump_state(state: ScopeState) -> dict[str, str]:
         "ceiling_consecutive_at_max": str(int(state.ceiling_consecutive_at_max)),
         "ceiling_last_adjusted_at": f"{state.ceiling_last_adjusted_at:.12f}",
     }
+
+
+def _load_model_limit_state(fields: Mapping[str, str]) -> ModelLimitState:
+    return ModelLimitState(
+        active=_to_int(fields.get("active"), 0) == 1,
+        request_rate=_to_float(fields.get("request_rate"), 0.0),
+        token_rate=_to_float(fields.get("token_rate"), 0.0),
+        next_request_at=_to_float(fields.get("next_request_at"), 0.0),
+        next_token_at=_to_float(fields.get("next_token_at"), 0.0),
+        cooldown_until=_to_float(fields.get("cooldown_until"), 0.0),
+        success_count=_to_int(fields.get("success_count"), 0),
+        failure_count=_to_int(fields.get("failure_count"), 0),
+        updated_at=_to_float(fields.get("updated_at"), 0.0),
+        evidence_count=_to_int(fields.get("evidence_count"), 0),
+        last_evidence_at=_to_float(fields.get("last_evidence_at"), 0.0),
+        last_success_at=_to_float(fields.get("last_success_at"), 0.0),
+        last_rate_limit_at=_to_float(fields.get("last_rate_limit_at"), 0.0),
+    )
+
+
+def _load_model_limit_states(raw: Mapping[str, str]) -> dict[str, ModelLimitState]:
+    grouped: dict[str, dict[str, str]] = {}
+    for key, value in raw.items():
+        if not key.startswith("model:"):
+            continue
+        _, model_key, field_name = key.split(":", 2)
+        grouped.setdefault(model_key, {})[field_name] = value
+    return {
+        model_key: _load_model_limit_state(fields)
+        for model_key, fields in grouped.items()
+    }
+
+
+def _dump_model_limit_state(model_key: str, state: ModelLimitState) -> dict[str, str]:
+    prefix = f"model:{model_key}:"
+    return {
+        f"{prefix}active": "1" if state.active else "0",
+        f"{prefix}request_rate": f"{state.request_rate:.12f}",
+        f"{prefix}token_rate": f"{state.token_rate:.12f}",
+        f"{prefix}next_request_at": f"{state.next_request_at:.12f}",
+        f"{prefix}next_token_at": f"{state.next_token_at:.12f}",
+        f"{prefix}cooldown_until": f"{state.cooldown_until:.12f}",
+        f"{prefix}success_count": str(int(state.success_count)),
+        f"{prefix}failure_count": str(int(state.failure_count)),
+        f"{prefix}updated_at": f"{state.updated_at:.12f}",
+        f"{prefix}evidence_count": str(int(state.evidence_count)),
+        f"{prefix}last_evidence_at": f"{state.last_evidence_at:.12f}",
+        f"{prefix}last_success_at": f"{state.last_success_at:.12f}",
+        f"{prefix}last_rate_limit_at": f"{state.last_rate_limit_at:.12f}",
+    }
+
+
+def _dump_hierarchy_state(
+    vendor_state: ScopeState,
+    models: Mapping[str, ModelLimitState],
+) -> dict[str, str]:
+    dumped = _dump_state(vendor_state)
+    for model_key, model_state in models.items():
+        dumped.update(_dump_model_limit_state(model_key, model_state))
+    return dumped
 
 
 def _effective_max_request_rate(state: ScopeState, policy: ScopePolicy) -> float:
@@ -1480,6 +1930,129 @@ def _clamp_state(state: ScopeState, policy: ScopePolicy) -> None:
     state.next_request_at = max(0.0, state.next_request_at)
     state.next_token_at = max(0.0, state.next_token_at)
     state.cooldown_until = max(0.0, state.cooldown_until)
+
+
+def _scope_wait_seconds(state: ScopeState | ModelLimitState, *, now: float) -> float:
+    return max(
+        0.0,
+        state.next_request_at - now,
+        state.next_token_at - now,
+        state.cooldown_until - now,
+    )
+
+
+def _reserve_scope(
+    state: ScopeState | ModelLimitState,
+    *,
+    request_rate: float,
+    token_rate: float,
+    now: float,
+    estimated_tokens: int,
+) -> None:
+    request_interval = 1.0 / request_rate
+    token_interval = float(estimated_tokens) / token_rate if estimated_tokens > 0 else 0.0
+    state.next_request_at = max(now, state.next_request_at) + request_interval
+    state.next_token_at = max(now, state.next_token_at) + token_interval
+    state.updated_at = now
+
+
+def _apply_rate_limit_backoff(
+    state: ScopeState | ModelLimitState,
+    policy: ScopePolicy,
+    *,
+    now: float,
+    cooldown_seconds: float | None,
+) -> None:
+    state.failure_count += 1
+    state.success_count = 0
+    state.request_rate = max(
+        policy.min_request_rate,
+        state.request_rate * policy.multiplicative_backoff,
+    )
+    state.token_rate = max(
+        policy.min_token_rate,
+        state.token_rate * policy.multiplicative_backoff,
+    )
+    cooldown = cooldown_seconds
+    if cooldown is None:
+        cooldown = policy.default_cooldown_seconds
+    state.cooldown_until = max(state.cooldown_until, now + max(cooldown, 0.0))
+
+
+def _apply_success_growth(
+    state: ScopeState | ModelLimitState,
+    policy: ScopePolicy,
+    *,
+    now: float,
+    estimated_tokens: int,
+    max_request_rate: float,
+    max_token_rate: float,
+) -> None:
+    state.failure_count = max(state.failure_count - 1, 0)
+    state.success_count += 1
+    if state.success_count <= policy.startup_successes:
+        state.request_rate = min(
+            max_request_rate,
+            state.request_rate * policy.startup_multiplier,
+        )
+        state.token_rate = min(
+            max_token_rate,
+            state.token_rate * policy.startup_multiplier,
+        )
+        state.updated_at = now
+        return
+
+    request_step = _exploration_step(
+        step=policy.request_additive_increase,
+        policy=policy,
+    )
+    state.request_rate = min(
+        max_request_rate,
+        state.request_rate + request_step,
+    )
+    token_step = max(
+        policy.token_additive_increase,
+        float(estimated_tokens) * 0.03,
+    )
+    state.token_rate = min(
+        max_token_rate,
+        state.token_rate + _exploration_step(step=token_step, policy=policy),
+    )
+    state.updated_at = now
+
+
+def _clamp_model_limit_state(state: ModelLimitState, policy: ScopePolicy) -> None:
+    if state.active:
+        state.request_rate = min(
+            policy.max_request_rate,
+            max(policy.min_request_rate, state.request_rate),
+        )
+        state.token_rate = min(
+            policy.max_token_rate,
+            max(policy.min_token_rate, state.token_rate),
+        )
+    else:
+        state.request_rate = 0.0
+        state.token_rate = 0.0
+        state.next_request_at = 0.0
+        state.next_token_at = 0.0
+        state.cooldown_until = 0.0
+    state.next_request_at = max(0.0, state.next_request_at)
+    state.next_token_at = max(0.0, state.next_token_at)
+    state.cooldown_until = max(0.0, state.cooldown_until)
+
+
+def _deactivate_model_limit_state(state: ModelLimitState) -> None:
+    state.active = False
+    state.request_rate = 0.0
+    state.token_rate = 0.0
+    state.next_request_at = 0.0
+    state.next_token_at = 0.0
+    state.cooldown_until = 0.0
+    state.success_count = 0
+    state.failure_count = 0
+    state.evidence_count = 0
+    state.last_evidence_at = 0.0
 
 
 def _update_adaptive_ceiling(
@@ -1571,6 +2144,7 @@ def _apply_header_feedback(
     snapshot: HeaderSnapshot,
     now: float,
     estimated_tokens: int,
+    adjust_rates: bool = True,
 ) -> None:
     max_req = _effective_max_request_rate(state, policy)
     max_tok = _effective_max_token_rate(state, policy)
@@ -1580,7 +2154,7 @@ def _apply_header_feedback(
         reset = max(snapshot.request_reset_seconds, 0.001)
         if snapshot.request_remaining <= 0:
             state.cooldown_until = max(state.cooldown_until, now + reset)
-        else:
+        elif adjust_rates:
             derived_rate = snapshot.request_remaining / reset
             state.request_rate = _blend_rate(
                 current=state.request_rate,
@@ -1588,7 +2162,11 @@ def _apply_header_feedback(
                 min_rate=policy.min_request_rate,
                 max_rate=max_req,
             )
-    elif snapshot.request_limit is not None and snapshot.request_reset_seconds is not None:
+    elif (
+        adjust_rates
+        and snapshot.request_limit is not None
+        and snapshot.request_reset_seconds is not None
+    ):
         reset = max(snapshot.request_reset_seconds, 0.001)
         derived_rate = snapshot.request_limit / reset
         state.request_rate = _blend_rate(
@@ -1603,7 +2181,7 @@ def _apply_header_feedback(
         reset = max(snapshot.token_reset_seconds, 0.001)
         if snapshot.token_remaining <= float(max(estimated_tokens, 1)):
             state.cooldown_until = max(state.cooldown_until, now + reset)
-        else:
+        elif adjust_rates:
             derived_rate = snapshot.token_remaining / reset
             state.token_rate = _blend_rate(
                 current=state.token_rate,
@@ -1611,7 +2189,11 @@ def _apply_header_feedback(
                 min_rate=policy.min_token_rate,
                 max_rate=max_tok,
             )
-    elif snapshot.token_limit is not None and snapshot.token_reset_seconds is not None:
+    elif (
+        adjust_rates
+        and snapshot.token_limit is not None
+        and snapshot.token_reset_seconds is not None
+    ):
         reset = max(snapshot.token_reset_seconds, 0.001)
         derived_rate = snapshot.token_limit / reset
         state.token_rate = _blend_rate(

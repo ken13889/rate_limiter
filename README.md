@@ -2,6 +2,10 @@
 
 Adaptive Rate Limiter is a production-focused Python library for distributed API throttling. It learns provider limits from OpenAI-style and IETF RateLimit response headers when they exist, falls back to AIMD discovery when they do not, and exposes optional telemetry without making observability dependencies mandatory.
 
+The limiter now enforces throughput hierarchically: a shared vendor-wide cap is always learned and enforced, while stricter per-model caps are inferred only when fresh multi-model traffic shows that one model is being constrained more tightly than its peers. Sparse or stale cross-model activity is ignored for that inference path.
+
+Header-driven and headerless providers are both supported. If a provider returns `x-ratelimit-*`, IETF `RateLimit-*`, or `Retry-After`, those signals are blended into the learned vendor cap. If it returns only successes and occasional `429` or quota-exhausted errors, the limiter falls back to AIMD discovery plus multiplicative backoff and the configured default cooldown.
+
 The default runtime posture is conservative: invalid scope values raise immediately, and internal store errors fail closed unless you explicitly opt into fail-open behavior.
 
 ## Installation

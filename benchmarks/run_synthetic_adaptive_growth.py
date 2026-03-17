@@ -1,4 +1,4 @@
-"""Synthetic benchmark for adaptive limiter growth under all-success traffic.
+"""Synthetic benchmark for adaptive limiter growth under synthetic provider traffic.
 
 The benchmark launches many fake "model runs" across multiple vendor/model
 scopes. Each run:
@@ -6,6 +6,9 @@ scopes. Each run:
 1. waits on the limiter,
 2. sleeps for a fixed duration to simulate model runtime,
 3. records a successful result back into the limiter.
+
+Optional synthetic provider caps can inject rate limits to exercise header-driven
+or headerless discovery under flat or hierarchical upstream policies.
 
 Artifacts are written under benchmark_results/<timestamp>/.
 """
@@ -23,7 +26,7 @@ from collections import deque
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 try:
     import matplotlib
@@ -123,6 +126,90 @@ class FakeProviderRateLimit:
                 per_scope[scope] = len(bucket)
                 aggregate += len(bucket)
             return aggregate, self._limit_per_window * len(scopes), per_scope
+
+    def _prune(self, bucket: deque[float], now: float) -> None:
+        while bucket and (now - bucket[0]) >= self._window_seconds:
+            bucket.popleft()
+
+
+class ProviderRateLimit(Protocol):
+    async def try_start(self, *, scope: tuple[str, str]) -> tuple[bool, float]:
+        ...
+
+    async def snapshot(
+        self,
+        *,
+        scopes: list[tuple[str, str]],
+    ) -> tuple[int, int, dict[tuple[str, str], int]]:
+        ...
+
+
+class FakeHierarchicalProviderRateLimit:
+    """Sliding-window fake upstream cap with vendor-wide and scope-specific limits."""
+
+    def __init__(
+        self,
+        *,
+        vendor_limit_per_window: int,
+        window_seconds: float,
+        scope_limit_overrides: Mapping[tuple[str, str], int] | None = None,
+    ) -> None:
+        self._vendor_limit_per_window = vendor_limit_per_window
+        self._window_seconds = window_seconds
+        self._scope_limit_overrides = {
+            scope: limit
+            for scope, limit in (scope_limit_overrides or {}).items()
+            if limit > 0
+        }
+        self._lock = asyncio.Lock()
+        self._accepted_by_vendor: dict[str, deque[float]] = {}
+        self._accepted_by_scope: dict[tuple[str, str], deque[float]] = {}
+
+    async def try_start(self, *, scope: tuple[str, str]) -> tuple[bool, float]:
+        vendor, _model = scope
+        now = time.monotonic()
+        async with self._lock:
+            vendor_bucket = self._accepted_by_vendor.setdefault(vendor, deque())
+            scope_bucket = self._accepted_by_scope.setdefault(scope, deque())
+            self._prune(vendor_bucket, now)
+            self._prune(scope_bucket, now)
+
+            retry_after = 0.0
+            if self._vendor_limit_per_window > 0 and len(vendor_bucket) >= self._vendor_limit_per_window:
+                retry_after = max(retry_after, self._window_seconds - (now - vendor_bucket[0]))
+
+            scope_limit = self._scope_limit_overrides.get(scope)
+            if scope_limit is not None and len(scope_bucket) >= scope_limit:
+                retry_after = max(retry_after, self._window_seconds - (now - scope_bucket[0]))
+
+            if retry_after > 0:
+                return False, max(retry_after, 0.0)
+
+            vendor_bucket.append(now)
+            scope_bucket.append(now)
+            return True, 0.0
+
+    async def snapshot(
+        self,
+        *,
+        scopes: list[tuple[str, str]],
+    ) -> tuple[int, int, dict[tuple[str, str], int]]:
+        now = time.monotonic()
+        async with self._lock:
+            per_scope: dict[tuple[str, str], int] = {}
+            per_vendor_total: dict[str, int] = {}
+            for scope in scopes:
+                vendor, _model = scope
+                vendor_bucket = self._accepted_by_vendor.setdefault(vendor, deque())
+                scope_bucket = self._accepted_by_scope.setdefault(scope, deque())
+                self._prune(vendor_bucket, now)
+                self._prune(scope_bucket, now)
+                per_scope[scope] = len(scope_bucket)
+                per_vendor_total[vendor] = len(vendor_bucket)
+
+            aggregate = sum(per_vendor_total.values())
+            aggregate_cap = self._vendor_limit_per_window * len(per_vendor_total)
+            return aggregate, aggregate_cap, per_scope
 
     def _prune(self, bucket: deque[float], now: float) -> None:
         while bucket and (now - bucket[0]) >= self._window_seconds:
@@ -252,6 +339,54 @@ def build_scopes(vendors: tuple[str, ...], models: tuple[str, ...]) -> list[tupl
     return [(vendor, f"{vendor}-{model}") for vendor in vendors for model in models]
 
 
+def parse_model_limit_per_window(entries: list[str]) -> dict[str, int]:
+    parsed: dict[str, int] = {}
+    for entry in entries:
+        raw = entry.strip()
+        if not raw:
+            continue
+        model_suffix, separator, limit_text = raw.partition("=")
+        if separator != "=" or not model_suffix.strip() or not limit_text.strip():
+            raise ValueError(
+                "model limit entries must be in the form model=limit, "
+                f"received {entry!r}"
+            )
+        limit = int(limit_text)
+        if limit <= 0:
+            raise ValueError(f"model limit must be > 0, received {entry!r}")
+        parsed[model_suffix.strip()] = limit
+    return parsed
+
+
+def build_scope_limit_overrides(
+    *,
+    vendors: tuple[str, ...],
+    model_suffix_limits: Mapping[str, int],
+) -> dict[tuple[str, str], int]:
+    overrides: dict[tuple[str, str], int] = {}
+    for vendor in vendors:
+        for model_suffix, limit in model_suffix_limits.items():
+            overrides[(vendor, f"{vendor}-{model_suffix}")] = limit
+    return overrides
+
+
+def benchmark_name_suffix(args: argparse.Namespace) -> str:
+    parts: list[str] = []
+    if args.api_limit_per_window > 0:
+        parts.append(f"cap_{args.api_limit_per_window}_per_{int(args.api_window_seconds)}s")
+    if args.vendor_api_limit_per_window > 0:
+        parts.append(
+            f"vendorcap_{args.vendor_api_limit_per_window}_per_{int(args.api_window_seconds)}s"
+        )
+    if args.model_limit_per_window:
+        parts.append("modelcaps")
+    if parts and args.provider_feedback_mode != "retry-after":
+        parts.append(args.provider_feedback_mode.replace("-", "_"))
+    if not parts:
+        return ""
+    return "_" + "_".join(parts)
+
+
 async def synthetic_request(
     *,
     request_id: int,
@@ -262,7 +397,8 @@ async def synthetic_request(
     actual_tokens: int,
     limiter: AdaptiveRateSemaphore,
     tracker: BenchmarkTracker,
-    provider_limit: FakeProviderRateLimit | None,
+    provider_limit: ProviderRateLimit | None,
+    provider_feedback_mode: str,
     started_at: float,
 ) -> None:
     scope = (vendor, model)
@@ -293,13 +429,18 @@ async def synthetic_request(
 
         rate_limited_attempts += 1
         await tracker.note_rate_limited(scope=scope)
+        headers = (
+            {"retry-after": f"{retry_after:.3f}"}
+            if provider_feedback_mode == "retry-after"
+            else None
+        )
         await limiter.record_result(
             vendor=vendor,
             model=model,
             category="synthetic",
             estimated_tokens=acquired_tokens,
             actual_tokens=None,
-            headers={"retry-after": f"{retry_after:.3f}"},
+            headers=headers,
             status_code=429,
             error_message="synthetic upstream rate limit",
         )
@@ -339,7 +480,7 @@ async def sample_timeline(
     limiter: AdaptiveRateSemaphore,
     tracker: BenchmarkTracker,
     scopes: list[tuple[str, str]],
-    provider_limit: FakeProviderRateLimit | None,
+    provider_limit: ProviderRateLimit | None,
     total_requests: int,
     sample_interval: float,
     started_at: float,
@@ -663,24 +804,32 @@ async def run_benchmark(args: argparse.Namespace) -> Path:
         high_load_wait_seconds=args.high_load_wait_seconds,
     )
     tracker = BenchmarkTracker(scopes)
-    provider_limit = (
-        FakeProviderRateLimit(
+    scope_limit_overrides = build_scope_limit_overrides(
+        vendors=tuple(args.vendors),
+        model_suffix_limits=parse_model_limit_per_window(args.model_limit_per_window),
+    )
+    provider_limit: ProviderRateLimit | None
+    if args.vendor_api_limit_per_window > 0 or scope_limit_overrides:
+        provider_limit = FakeHierarchicalProviderRateLimit(
+            vendor_limit_per_window=args.vendor_api_limit_per_window,
+            window_seconds=args.api_window_seconds,
+            scope_limit_overrides=scope_limit_overrides,
+        )
+    elif args.api_limit_per_window > 0:
+        provider_limit = FakeProviderRateLimit(
             limit_per_window=args.api_limit_per_window,
             window_seconds=args.api_window_seconds,
         )
-        if args.api_limit_per_window > 0
-        else None
-    )
+    else:
+        provider_limit = None
 
     result_dir = (
         Path("benchmark_results")
         / (
             "synthetic_adaptive_growth"
             + (
-                f"_cap_{args.api_limit_per_window}_per_{int(args.api_window_seconds)}s"
-                if provider_limit is not None
-                else ""
-            )
+                benchmark_name_suffix(args)
+                )
             + f"_{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
         )
     )
@@ -715,6 +864,7 @@ async def run_benchmark(args: argparse.Namespace) -> Path:
                         limiter=limiter,
                         tracker=tracker,
                         provider_limit=provider_limit,
+                        provider_feedback_mode=args.provider_feedback_mode,
                         started_at=started_at,
                     )
                 )
@@ -792,7 +942,10 @@ async def run_benchmark(args: argparse.Namespace) -> Path:
         "startup_multiplier": args.startup_multiplier,
         "startup_successes": args.startup_successes,
         "api_limit_per_window": args.api_limit_per_window,
+        "vendor_api_limit_per_window": args.vendor_api_limit_per_window,
+        "model_limit_per_window": list(args.model_limit_per_window),
         "api_window_seconds": args.api_window_seconds,
+        "provider_feedback_mode": args.provider_feedback_mode,
     }
 
     (result_dir / "summary.json").write_text(
@@ -831,7 +984,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--stall-threshold-seconds", type=float, default=15.0)
     parser.add_argument("--high-load-wait-seconds", type=float, default=5.0)
     parser.add_argument("--api-limit-per-window", type=int, default=0)
+    parser.add_argument("--vendor-api-limit-per-window", type=int, default=0)
+    parser.add_argument(
+        "--model-limit-per-window",
+        nargs="*",
+        default=[],
+        help="Per logical model suffix override in the form model=limit, for example reasoning=20",
+    )
     parser.add_argument("--api-window-seconds", type=float, default=60.0)
+    parser.add_argument(
+        "--provider-feedback-mode",
+        choices=("retry-after", "status-only"),
+        default="retry-after",
+    )
     return parser.parse_args()
 
 

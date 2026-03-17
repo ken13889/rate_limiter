@@ -151,6 +151,42 @@ async def test_rate_limit_feedback_applies_cooldown() -> None:
 
 
 @pytest.mark.asyncio
+async def test_rate_limit_without_headers_uses_discovery_backoff_and_default_cooldown() -> None:
+    clock = FakeClock()
+    limiter = AdaptiveRateSemaphore(
+        store=InMemoryStateStore(),
+        clock=clock.now,
+        sleep=clock.sleep,
+        default_policy=ScopePolicy(
+            initial_request_rate=4.0,
+            max_request_rate=8.0,
+            initial_token_rate=400.0,
+            max_token_rate=800.0,
+            multiplicative_backoff=0.5,
+            default_cooldown_seconds=3.0,
+        ),
+    )
+
+    await limiter.record_result(
+        vendor="google",
+        model="gemini-2.5-pro",
+        status_code=429,
+    )
+
+    state = await limiter.inspect_state(vendor="google", model="gemini-2.5-pro")
+    acquired, wait_seconds = await limiter.try_acquire(
+        vendor="google",
+        model="gemini-2.5-pro",
+    )
+
+    assert state.request_rate == pytest.approx(2.0)
+    assert state.token_rate == pytest.approx(200.0)
+    assert state.cooldown_until == pytest.approx(3.0)
+    assert acquired is False
+    assert wait_seconds == pytest.approx(3.0)
+
+
+@pytest.mark.asyncio
 async def test_telemetry_is_optional_and_only_emits_when_configured() -> None:
     clock = FakeClock()
     telemetry = RecordingTelemetry()
@@ -369,7 +405,7 @@ async def test_try_acquire_uses_store_time_for_shared_state() -> None:
 
     assert acquired is True
     assert wait_seconds == 0.0
-    scope_state = client.data["adaptive-rate:openai:gpt-5"]
+    scope_state = client.data["adaptive-rate:vendor:openai"]
     assert float(scope_state["next_request_at"]) == pytest.approx(50.5)
     assert float(scope_state["updated_at"]) == pytest.approx(50.0)
     assert client.time_calls == 1
@@ -394,7 +430,7 @@ async def test_try_acquire_refreshes_store_time_after_watch_retry() -> None:
 
     assert acquired is True
     assert wait_seconds == 0.0
-    scope_state = client.data["adaptive-rate:openai:gpt-5"]
+    scope_state = client.data["adaptive-rate:vendor:openai"]
     assert float(scope_state["next_request_at"]) == pytest.approx(60.5)
     assert float(scope_state["updated_at"]) == pytest.approx(60.0)
     assert client.time_calls == 2
@@ -413,7 +449,7 @@ async def test_record_result_uses_store_time_for_cooldown_state() -> None:
         headers={"retry-after": "2"},
     )
 
-    scope_state = client.data["adaptive-rate:openai:gpt-5"]
+    scope_state = client.data["adaptive-rate:vendor:openai"]
     assert float(scope_state["cooldown_until"]) == pytest.approx(27.0)
     assert float(scope_state["updated_at"]) == pytest.approx(25.0)
     assert client.time_calls == 1
@@ -433,7 +469,7 @@ async def test_record_result_resolves_http_date_retry_after_against_store_time()
         headers={"retry-after": retry_after},
     )
 
-    scope_state = client.data["adaptive-rate:openai:gpt-5"]
+    scope_state = client.data["adaptive-rate:vendor:openai"]
     assert float(scope_state["cooldown_until"]) == pytest.approx(130.0)
     assert client.time_calls == 1
 
@@ -451,7 +487,7 @@ async def test_record_result_refreshes_store_time_after_watch_retry() -> None:
         headers={"retry-after": "2"},
     )
 
-    scope_state = client.data["adaptive-rate:openai:gpt-5"]
+    scope_state = client.data["adaptive-rate:vendor:openai"]
     assert float(scope_state["cooldown_until"]) == pytest.approx(122.0)
     assert float(scope_state["updated_at"]) == pytest.approx(120.0)
     assert client.time_calls == 2
@@ -483,6 +519,88 @@ async def test_header_only_throttling_applies_backoff_without_429() -> None:
     assert state.failure_count == 1
     assert state.success_count == 0
     assert state.cooldown_until > 0.0
+
+
+@pytest.mark.asyncio
+async def test_recent_peer_success_activates_model_cap_without_backing_off_vendor() -> None:
+    clock = FakeClock()
+    store = InMemoryStateStore()
+    limiter = AdaptiveRateSemaphore(
+        store=store,
+        clock=clock.now,
+        sleep=clock.sleep,
+        default_policy=ScopePolicy(
+            initial_request_rate=4.0,
+            max_request_rate=4.0,
+            initial_token_rate=4_000.0,
+            max_token_rate=4_000.0,
+        ),
+    )
+
+    clock.value = 10.0
+    await limiter.record_result(
+        vendor="openai",
+        model="gpt-4o",
+        status_code=200,
+    )
+
+    clock.value = 11.0
+    await limiter.record_result(
+        vendor="openai",
+        model="gpt-5",
+        status_code=429,
+    )
+
+    vendor_state = await limiter.inspect_vendor_state(vendor="openai")
+    constrained = await limiter.inspect_state(vendor="openai", model="gpt-5")
+    unconstrained = await limiter.inspect_state(vendor="openai", model="gpt-4o")
+    raw = store._state["adaptive-rate:vendor:openai"]
+
+    assert vendor_state.request_rate == pytest.approx(4.0)
+    assert constrained.request_rate == pytest.approx(2.0)
+    assert unconstrained.request_rate == pytest.approx(4.0)
+    assert raw["model:gpt-5:active"] == "1"
+    assert raw["model:gpt-4o:active"] == "0"
+
+
+@pytest.mark.asyncio
+async def test_stale_cross_model_signal_does_not_create_new_model_cap() -> None:
+    clock = FakeClock()
+    store = InMemoryStateStore()
+    limiter = AdaptiveRateSemaphore(
+        store=store,
+        clock=clock.now,
+        sleep=clock.sleep,
+        default_policy=ScopePolicy(
+            initial_request_rate=4.0,
+            max_request_rate=4.0,
+            initial_token_rate=4_000.0,
+            max_token_rate=4_000.0,
+        ),
+    )
+
+    clock.value = 10.0
+    await limiter.record_result(
+        vendor="openai",
+        model="gpt-5",
+        status_code=429,
+    )
+
+    clock.value = 200.0
+    await limiter.record_result(
+        vendor="openai",
+        model="gpt-4o",
+        status_code=200,
+    )
+
+    vendor_state = await limiter.inspect_vendor_state(vendor="openai")
+    second_state = await limiter.inspect_state(vendor="openai", model="gpt-4o")
+    raw = store._state["adaptive-rate:vendor:openai"]
+
+    assert vendor_state.request_rate == pytest.approx(2.5)
+    assert second_state.request_rate == pytest.approx(vendor_state.request_rate)
+    assert raw["model:gpt-5:active"] == "0"
+    assert raw["model:gpt-4o:active"] == "0"
 
 
 @pytest.mark.asyncio
@@ -581,6 +699,34 @@ async def test_concurrent_acquire_serializes_under_heavy_contention() -> None:
         return clock.now()
 
     first_finished_at, second_finished_at = await asyncio.gather(acquire_once(), acquire_once())
+
+    assert sorted((first_finished_at, second_finished_at)) == [0.0, 1.0]
+
+
+@pytest.mark.asyncio
+async def test_vendor_limit_is_shared_across_models() -> None:
+    clock = FakeClock()
+    limiter = AdaptiveRateSemaphore(
+        store=InMemoryStateStore(),
+        clock=clock.now,
+        sleep=clock.sleep,
+        jitter_seconds=0.0,
+        default_policy=ScopePolicy(
+            initial_request_rate=1.0,
+            max_request_rate=1.0,
+            initial_token_rate=10_000.0,
+            max_token_rate=10_000.0,
+        ),
+    )
+
+    async def acquire_once(model: str) -> float:
+        await limiter.acquire(vendor="openai", model=model)
+        return clock.now()
+
+    first_finished_at, second_finished_at = await asyncio.gather(
+        acquire_once("gpt-5"),
+        acquire_once("gpt-4o"),
+    )
 
     assert sorted((first_finished_at, second_finished_at)) == [0.0, 1.0]
 
