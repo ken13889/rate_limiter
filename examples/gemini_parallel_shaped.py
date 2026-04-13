@@ -47,6 +47,8 @@ TOTAL_REQUESTS = clamp_total_requests(int(os.getenv("TOTAL_REQUESTS", "30")))
 MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "4000"))
 RPM = float(os.getenv("GOOGLE_RPM", os.getenv("GEMINI_RPM", "500")))
 TPM = float(os.getenv("GOOGLE_TPM", os.getenv("GEMINI_TPM", "200000")))
+RPD_TEXT = os.getenv("GOOGLE_RPD", os.getenv("GEMINI_RPD", "")).strip()
+RPD = None if not RPD_TEXT else int(RPD_TEXT)
 MAX_CONCURRENCY_FRACTION = max(
     0.0,
     float(os.getenv("GEMINI_MAX_CONCURRENCY_FRACTION", "0.1")),
@@ -114,6 +116,8 @@ async def run_one(index: int, client: Client, limiter: RateSemaphore) -> RunResu
         "TPM": TPM,
         "utilization_fraction": UTILIZATION_FRACTION,
     }
+    if RPD is not None:
+        model_limits["RPD"] = RPD
     if MAX_CONCURRENCY_FRACTION > 0.0:
         model_limits["max_concurrency"] = max(1, math.ceil(RPM * MAX_CONCURRENCY_FRACTION))
     job_id = f"gemini-example-{index}"
@@ -135,6 +139,7 @@ async def run_one(index: int, client: Client, limiter: RateSemaphore) -> RunResu
             model_family=MODEL_FAMILY,
             model_limits=model_limits,
             estimated_tokens=estimated_tokens,
+            model_name=MODEL,
             job_id=job_id,
             retry_policy=RETRY_POLICY,
             operation=lambda: client.aio.models.generate_content(

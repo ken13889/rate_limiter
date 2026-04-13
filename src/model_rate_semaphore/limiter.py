@@ -63,6 +63,7 @@ async def _acquire_with_observability(
     model_family: str,
     model_limits: ModelLimitsLike,
     estimated_tokens: int,
+    model_name: str | None,
     job_id: str | None,
     timeout: float | None,
 ) -> Permit:
@@ -76,6 +77,8 @@ async def _acquire_with_observability(
             "model_rate_semaphore.timeout_seconds": timeout,
             "model_rate_semaphore.job_id_present": job_id is not None,
         }
+        if model_name is not None:
+            span_attributes["model_rate_semaphore.model_name"] = model_name
     with start_operation_span(
         "model_rate_semaphore.acquire",
         attributes=span_attributes,
@@ -85,6 +88,7 @@ async def _acquire_with_observability(
                 model_family=model_family,
                 model_limits=model_limits,
                 estimated_tokens=estimated_tokens,
+                model_name=model_name,
                 job_id=job_id,
                 timeout=timeout,
             )
@@ -95,6 +99,7 @@ async def _acquire_with_observability(
                     "event": "semaphore.acquire",
                     "backend": backend_name,
                     "model_family": model_family,
+                    "model_name": model_name,
                     "estimated_tokens": estimated_tokens,
                     "timeout_seconds": timeout,
                     "requested_job_id": job_id,
@@ -109,6 +114,7 @@ async def _acquire_with_observability(
             _LOGGER,
             backend=backend_name,
             model_family=model_family,
+            model_name=model_name,
             estimated_tokens=estimated_tokens,
             timeout_seconds=timeout,
             requested_job_id=job_id,
@@ -167,6 +173,8 @@ async def _release_with_observability(
 
         if span is not None:
             span.set_attribute("model_rate_semaphore.model_family", status.model_family)
+            if status.model_name is not None:
+                span.set_attribute("model_rate_semaphore.model_name", status.model_name)
             span.set_attribute("model_rate_semaphore.state", status.state)
             span.set_attribute(
                 "model_rate_semaphore.adaptive_multiplier",
@@ -181,6 +189,7 @@ async def _release_with_observability(
             failure_message=failure_message,
             retry_after_seconds=retry_after_seconds,
             model_family=status.model_family,
+            model_name=status.model_name,
             state=status.state,
             waited_seconds=status.waited_seconds,
             running_jobs_in_family=status.running_jobs_in_family,
@@ -219,6 +228,8 @@ async def _get_job_status_with_observability(
 
         if span is not None:
             span.set_attribute("model_rate_semaphore.model_family", status.model_family)
+            if status.model_name is not None:
+                span.set_attribute("model_rate_semaphore.model_name", status.model_name)
             span.set_attribute("model_rate_semaphore.state", status.state)
         if _LOGGER.isEnabledFor(logging.DEBUG):
             _LOGGER.debug(
@@ -228,6 +239,7 @@ async def _get_job_status_with_observability(
                     "backend": backend_name,
                     "job_id": job_id,
                     "model_family": status.model_family,
+                    "model_name": status.model_name,
                     "state": status.state,
                     "queue_position": status.queue_position,
                 },
@@ -242,6 +254,7 @@ class Coordinator(Protocol):
         model_family: str,
         model_limits: ModelLimitsLike,
         estimated_tokens: int,
+        model_name: str | None = None,
         job_id: str | None = None,
         timeout: float | None = None,
     ) -> Permit:
@@ -293,6 +306,7 @@ class Coordinator(Protocol):
 class _Lease:
     coordinator: Coordinator
     model_family: str
+    model_name: str | None
     model_limits: ModelLimitsLike
     estimated_tokens: int
     requested_job_id: str | None
@@ -322,6 +336,7 @@ class _Lease:
         self._permit = await _acquire_with_observability(
             self.coordinator,
             model_family=self.model_family,
+            model_name=self.model_name,
             model_limits=self.model_limits,
             estimated_tokens=self.estimated_tokens,
             job_id=self.requested_job_id,
@@ -440,12 +455,14 @@ class RateSemaphore:
         model_family: str,
         model_limits: ModelLimitsLike,
         estimated_tokens: int,
+        model_name: str | None = None,
         job_id: str | None = None,
         timeout: float | None = None,
     ) -> _Lease:
         return _Lease(
             coordinator=self._coordinator,
             model_family=model_family,
+            model_name=model_name,
             model_limits=model_limits,
             estimated_tokens=estimated_tokens,
             requested_job_id=job_id,
@@ -458,11 +475,13 @@ class RateSemaphore:
         model_family: str,
         model_limits: ModelLimitsLike,
         estimated_tokens: int,
+        model_name: str | None = None,
         job_id: str | None = None,
         timeout: float | None = None,
     ) -> _Lease:
         return self.acquire(
             model_family=model_family,
+            model_name=model_name,
             model_limits=model_limits,
             estimated_tokens=estimated_tokens,
             job_id=job_id,
@@ -476,6 +495,7 @@ class RateSemaphore:
         model_limits: ModelLimitsLike,
         estimated_tokens: int,
         operation: Callable[[], Awaitable[T]],
+        model_name: str | None = None,
         job_id: str | None = None,
         timeout: float | None = None,
         retry_policy: RetryPolicy | None = None,
@@ -503,6 +523,7 @@ class RateSemaphore:
             attempt_job_id = _attempt_job_id(job_id, attempt_number)
             async with self.acquire(
                 model_family=model_family,
+                model_name=model_name,
                 model_limits=model_limits,
                 estimated_tokens=estimated_tokens,
                 job_id=attempt_job_id,
@@ -617,12 +638,14 @@ class RateSemaphore:
         model_family: str,
         model_limits: ModelLimitsLike,
         estimated_tokens: int,
+        model_name: str | None = None,
         job_id: str | None = None,
         timeout: float | None = None,
     ) -> Permit:
         return await _acquire_with_observability(
             self._coordinator,
             model_family=model_family,
+            model_name=model_name,
             model_limits=model_limits,
             estimated_tokens=estimated_tokens,
             job_id=job_id,

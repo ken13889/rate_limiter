@@ -121,6 +121,7 @@ class _PassiveJobEventLogger:
         requested_job_id: str | None,
         job_id: str,
         waited_seconds: float,
+        model_name: str | None = None,
     ) -> None:
         mode = _JOB_EVENT_LOG_MODE
         if mode == "per_job":
@@ -131,6 +132,7 @@ class _PassiveJobEventLogger:
                         "event": "semaphore.admitted",
                         "backend": backend,
                         "model_family": model_family,
+                        "model_name": model_name,
                         "estimated_tokens": estimated_tokens,
                         "timeout_seconds": timeout_seconds,
                         "requested_job_id": requested_job_id,
@@ -164,6 +166,7 @@ class _PassiveJobEventLogger:
         waited_seconds: float,
         running_jobs_in_family: int,
         adaptive_multiplier: float,
+        model_name: str | None = None,
     ) -> None:
         is_anomaly = state is JobState.FAILED or rate_limited or failure_message is not None
         mode = _JOB_EVENT_LOG_MODE
@@ -183,6 +186,7 @@ class _PassiveJobEventLogger:
                         "failure_message": failure_message,
                         "retry_after_seconds": retry_after_seconds,
                         "model_family": model_family,
+                        "model_name": model_name,
                         "state": state,
                         "waited_seconds": waited_seconds,
                         "running_jobs_in_family": running_jobs_in_family,
@@ -331,11 +335,13 @@ def emit_semaphore_admission_log(
     requested_job_id: str | None,
     job_id: str,
     waited_seconds: float,
+    model_name: str | None = None,
 ) -> None:
     _JOB_EVENT_SUMMARIZER.emit_admission(
         logger,
         backend=backend,
         model_family=model_family,
+        model_name=model_name,
         estimated_tokens=estimated_tokens,
         timeout_seconds=timeout_seconds,
         requested_job_id=requested_job_id,
@@ -358,6 +364,7 @@ def emit_semaphore_release_log(
     waited_seconds: float,
     running_jobs_in_family: int,
     adaptive_multiplier: float,
+    model_name: str | None = None,
 ) -> None:
     _JOB_EVENT_SUMMARIZER.emit_release(
         logger,
@@ -368,6 +375,7 @@ def emit_semaphore_release_log(
         failure_message=failure_message,
         retry_after_seconds=retry_after_seconds,
         model_family=model_family,
+        model_name=model_name,
         state=state,
         waited_seconds=waited_seconds,
         running_jobs_in_family=running_jobs_in_family,

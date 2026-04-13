@@ -7,10 +7,12 @@ from typing import TypedDict
 
 
 class ModelLimitsDict(TypedDict, total=False):
-    rpm: float
-    tpm: float
-    RPM: float
-    TPM: float
+    rpm: float | None
+    tpm: float | None
+    rpd: int | None
+    RPM: float | None
+    TPM: float | None
+    RPD: int | None
     max_concurrency: int
     burst_seconds: float
     idle_ttl_seconds: float
@@ -24,8 +26,9 @@ class ModelLimitsDict(TypedDict, total=False):
 
 @dataclass(frozen=True, slots=True)
 class ModelLimits:
-    rpm: float
-    tpm: float
+    rpm: float | None = None
+    tpm: float | None = None
+    rpd: int | None = None
     max_concurrency: int | None = None
     burst_seconds: float = 0.0
     idle_ttl_seconds: float = 300.0
@@ -37,10 +40,12 @@ class ModelLimits:
     recovery_job_count: int = 5
 
     def __post_init__(self) -> None:
-        if self.rpm <= 0:
-            raise ValueError("rpm must be > 0")
-        if self.tpm <= 0:
-            raise ValueError("tpm must be > 0")
+        if self.rpm is not None and self.rpm <= 0:
+            raise ValueError("rpm must be > 0 when provided")
+        if self.tpm is not None and self.tpm <= 0:
+            raise ValueError("tpm must be > 0 when provided")
+        if self.rpd is not None and self.rpd <= 0:
+            raise ValueError("rpd must be > 0 when provided")
         if self.max_concurrency is not None and self.max_concurrency <= 0:
             raise ValueError("max_concurrency must be > 0 when provided")
         if self.burst_seconds < 0:
@@ -73,6 +78,7 @@ class Permit:
     model_family: str
     estimated_tokens: int
     waited_seconds: float
+    model_name: str | None = None
 
 
 class JobState(StrEnum):
@@ -94,6 +100,7 @@ class JobStatus:
     running_jobs_in_family: int = 0
     adaptive_multiplier: float = 1.0
     failure_message: str | None = None
+    model_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,9 +187,20 @@ def normalize_model_limits(model_limits: ModelLimitsLike) -> ModelLimits:
                 return to_int(value)
         return None
 
+    def pick_optional_float(*keys: str) -> float | None:
+        for key in keys:
+            if key not in model_limits:
+                continue
+            value = model_limits.get(key)
+            if value is None:
+                return None
+            return to_float(value)
+        return None
+
     return ModelLimits(
-        rpm=pick("rpm", "RPM"),
-        tpm=pick("tpm", "TPM"),
+        rpm=pick_optional_float("rpm", "RPM"),
+        tpm=pick_optional_float("tpm", "TPM"),
+        rpd=pick_optional_int("rpd", "RPD"),
         max_concurrency=pick_optional_int("max_concurrency"),
         burst_seconds=pick("burst_seconds", default=0.0),
         idle_ttl_seconds=pick("idle_ttl_seconds", default=300.0),
@@ -206,6 +224,25 @@ def validate_estimated_tokens(estimated_tokens: int) -> int:
     if estimated_tokens <= 0:
         raise ValueError("estimated_tokens must be > 0")
     return estimated_tokens
+
+
+def validate_model_name(model_name: str | None) -> str | None:
+    if model_name is None:
+        return None
+    candidate = model_name.strip()
+    if not candidate:
+        raise ValueError("model_name must be a non-empty string")
+    return candidate
+
+
+def validate_model_name_for_limits(
+    model_name: str | None,
+    model_limits: ModelLimits,
+) -> str | None:
+    candidate = validate_model_name(model_name)
+    if model_limits.rpd is not None and candidate is None:
+        raise ValueError("model_name must be provided when model_limits includes rpd")
+    return candidate
 
 
 def validate_job_id(job_id: str | None) -> str | None:

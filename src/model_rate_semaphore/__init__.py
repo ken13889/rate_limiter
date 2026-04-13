@@ -1,5 +1,6 @@
 from .errors import (
     AcquireTimeoutError,
+    DailyRequestLimitExceededError,
     DuplicateJobError,
     JobNotFoundError,
     RateSemaphoreError,
@@ -33,6 +34,7 @@ from .types import (
 
 __all__ = [
     "AcquireTimeoutError",
+    "DailyRequestLimitExceededError",
     "DuplicateJobError",
     "ExecutionResult",
     "FamilyStatistics",

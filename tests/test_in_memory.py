@@ -6,6 +6,7 @@ import pytest
 
 from model_rate_semaphore import (
     AcquireTimeoutError,
+    DailyRequestLimitExceededError,
     InMemoryCoordinator,
     JobNotFoundError,
     JobState,
@@ -56,6 +57,14 @@ class ManualClock:
             event.set()
 
 
+class FakeWallClock:
+    def __init__(self, epoch_seconds: int = 0) -> None:
+        self.current_epoch_seconds = epoch_seconds
+
+    def now_epoch_seconds(self) -> int:
+        return self.current_epoch_seconds
+
+
 @pytest.mark.asyncio
 async def test_request_rate_is_smoothed_without_bursts() -> None:
     coordinator = InMemoryCoordinator(clock=FakeClock())
@@ -98,6 +107,63 @@ async def test_token_rate_can_dominate_request_rate() -> None:
 
     assert first.waited_seconds == pytest.approx(0.0)
     assert second.waited_seconds == pytest.approx(30.0)
+
+
+@pytest.mark.asyncio
+async def test_none_rpm_disables_request_shaping_but_keeps_tpm() -> None:
+    coordinator = InMemoryCoordinator(clock=FakeClock())
+
+    first = await coordinator.acquire(
+        model_family="gpt-5",
+        model_limits={"RPM": None, "TPM": 6_000},
+        estimated_tokens=100,
+    )
+    second = await coordinator.acquire(
+        model_family="gpt-5",
+        model_limits={"RPM": None, "TPM": 6_000},
+        estimated_tokens=100,
+    )
+
+    assert first.waited_seconds == pytest.approx(0.0)
+    assert second.waited_seconds == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+async def test_none_tpm_disables_token_shaping_but_keeps_rpm() -> None:
+    coordinator = InMemoryCoordinator(clock=FakeClock())
+
+    first = await coordinator.acquire(
+        model_family="gpt-5",
+        model_limits={"RPM": 60, "TPM": None},
+        estimated_tokens=3_000,
+    )
+    second = await coordinator.acquire(
+        model_family="gpt-5",
+        model_limits={"RPM": 60, "TPM": None},
+        estimated_tokens=3_000,
+    )
+
+    assert first.waited_seconds == pytest.approx(0.0)
+    assert second.waited_seconds == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+async def test_all_none_rate_fields_admit_immediately() -> None:
+    coordinator = InMemoryCoordinator(clock=FakeClock())
+
+    first = await coordinator.acquire(
+        model_family="gpt-5",
+        model_limits={"RPM": None, "TPM": None, "RPD": None},
+        estimated_tokens=1,
+    )
+    second = await coordinator.acquire(
+        model_family="gpt-5",
+        model_limits={"RPM": None, "TPM": None, "RPD": None},
+        estimated_tokens=1,
+    )
+
+    assert first.waited_seconds == pytest.approx(0.0)
+    assert second.waited_seconds == pytest.approx(0.0)
 
 
 @pytest.mark.asyncio
@@ -147,6 +213,128 @@ async def test_timeout_is_enforced() -> None:
     status = await coordinator.get_job_status("timed-out")
     assert status.state is JobState.FAILED
     assert status.failure_message is not None
+
+
+@pytest.mark.asyncio
+async def test_model_name_is_required_when_rpd_is_configured() -> None:
+    limiter = RateSemaphore.memory(clock=FakeClock())
+
+    with pytest.raises(ValueError, match="model_name"):
+        await limiter.wait(
+            model_family="google:gemini",
+            model_limits={"RPM": 60, "TPM": 1_000_000, "RPD": 1},
+            estimated_tokens=1,
+        )
+
+
+@pytest.mark.asyncio
+async def test_none_rpd_does_not_require_model_name() -> None:
+    limiter = RateSemaphore.memory(clock=FakeClock())
+
+    permit = await limiter.wait(
+        model_family="google:gemini",
+        model_limits={"RPM": None, "TPM": None, "RPD": None},
+        estimated_tokens=1,
+        job_id="no-rpd-model-name-needed",
+    )
+
+    assert permit.model_name is None
+    await limiter.release(permit.job_id, actual_tokens=1)
+
+
+@pytest.mark.asyncio
+async def test_rpd_is_scoped_per_model_and_resets_next_day_in_memory() -> None:
+    wall_clock = FakeWallClock(epoch_seconds=0)
+    limiter = RateSemaphore.memory(clock=FakeClock(), wall_clock=wall_clock)
+    limits = {"RPM": 10_000, "TPM": 1_000_000, "RPD": 1}
+
+    first = await limiter.wait(
+        model_family="google:gemini",
+        model_name="gemini-2.5-pro",
+        model_limits=limits,
+        estimated_tokens=1,
+        job_id="rpd-first",
+    )
+    assert first.model_name == "gemini-2.5-pro"
+    await limiter.release(first.job_id, actual_tokens=1)
+
+    first_status = await limiter.get_job_status(first.job_id)
+    assert first_status.model_name == "gemini-2.5-pro"
+
+    other_model = await limiter.wait(
+        model_family="google:gemini",
+        model_name="gemini-2.5-flash",
+        model_limits=limits,
+        estimated_tokens=1,
+        job_id="rpd-other-model",
+    )
+    await limiter.release(other_model.job_id, actual_tokens=1)
+
+    with pytest.raises(DailyRequestLimitExceededError) as exc_info:
+        await limiter.wait(
+            model_family="google:gemini",
+            model_name="gemini-2.5-pro",
+            model_limits=limits,
+            estimated_tokens=1,
+            job_id="rpd-exhausted",
+        )
+
+    assert exc_info.value.model_name == "gemini-2.5-pro"
+    assert exc_info.value.limit == 1
+    assert exc_info.value.retry_after_seconds == pytest.approx(86_400.0)
+
+    exhausted_status = await limiter.get_job_status("rpd-exhausted")
+    assert exhausted_status.state is JobState.FAILED
+    assert exhausted_status.model_name == "gemini-2.5-pro"
+
+    wall_clock.current_epoch_seconds += 86_400
+
+    next_day = await limiter.wait(
+        model_family="google:gemini",
+        model_name="gemini-2.5-pro",
+        model_limits=limits,
+        estimated_tokens=1,
+        job_id="rpd-next-day",
+    )
+    await limiter.release(next_day.job_id, actual_tokens=1)
+
+
+@pytest.mark.asyncio
+async def test_daily_limit_failure_unblocks_other_models_in_same_family() -> None:
+    wall_clock = FakeWallClock(epoch_seconds=0)
+    limiter = RateSemaphore.memory(clock=FakeClock(), wall_clock=wall_clock)
+    limits = {"RPM": 10_000, "TPM": 1_000_000, "RPD": 1}
+
+    exhausted = await limiter.wait(
+        model_family="google:gemini",
+        model_name="gemini-exhausted",
+        model_limits=limits,
+        estimated_tokens=1,
+        job_id="rpd-used-up",
+    )
+    await limiter.release(exhausted.job_id, actual_tokens=1)
+
+    with pytest.raises(DailyRequestLimitExceededError):
+        await limiter.wait(
+            model_family="google:gemini",
+            model_name="gemini-exhausted",
+            model_limits=limits,
+            estimated_tokens=1,
+            job_id="rpd-exhausted",
+        )
+
+    failed_status = await limiter.get_job_status("rpd-exhausted")
+    assert failed_status.state is JobState.FAILED
+
+    available = await limiter.wait(
+        model_family="google:gemini",
+        model_name="gemini-available",
+        model_limits=limits,
+        estimated_tokens=1,
+        job_id="rpd-available",
+    )
+    assert available.model_name == "gemini-available"
+    await limiter.release(available.job_id, actual_tokens=1)
 
 
 @pytest.mark.asyncio

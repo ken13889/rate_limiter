@@ -6,9 +6,17 @@ import uuid
 from collections import deque
 from dataclasses import dataclass, field
 
-from .clock import AsyncClock, MonotonicClock
+from .clock import (
+    AsyncClock,
+    FixedWindow,
+    MonotonicClock,
+    SystemWallClock,
+    WallClock,
+    fixed_window_for_epoch,
+)
 from .errors import (
     AcquireTimeoutError,
+    DailyRequestLimitExceededError,
     DuplicateJobError,
     JobNotFoundError,
     RateSemaphoreError,
@@ -35,6 +43,7 @@ from .types import (
     validate_estimated_tokens,
     validate_job_id,
     validate_model_family,
+    validate_model_name_for_limits,
     validate_retry_after_seconds,
 )
 
@@ -99,9 +108,16 @@ class _FamilyStatisticsAccumulator:
 
 
 @dataclass(slots=True)
+class _DailyRequestBucket:
+    used_requests: int = 0
+    expires_at_epoch_seconds: int = 0
+
+
+@dataclass(slots=True)
 class _JobRecord:
     job_id: str
     model_family: str
+    model_name: str | None
     limits: ModelLimits
     estimated_tokens: int
     submitted_at_us: int
@@ -142,6 +158,7 @@ class _JobRecord:
             running_jobs_in_family=running_jobs,
             adaptive_multiplier=adaptive_multiplier,
             failure_message=self.failure_message,
+            model_name=self.model_name,
         )
 
 
@@ -165,6 +182,7 @@ class InMemoryCoordinator:
         self,
         *,
         clock: AsyncClock | None = None,
+        wall_clock: WallClock | None = None,
         cleanup_interval_seconds: float = 30.0,
         finished_job_ttl_seconds: float = 300.0,
         active_job_ttl_seconds: float = 3_600.0,
@@ -182,9 +200,11 @@ class InMemoryCoordinator:
         self._queue_poll_interval_us = 50_000
         self._next_cleanup_us = 0
         self._lock = threading.RLock()
+        self._wall_clock = wall_clock or SystemWallClock()
         self._families: dict[str, _FamilyScheduler] = {}
         self._jobs: dict[str, _JobRecord] = {}
         self._statistics: dict[str, _FamilyStatisticsAccumulator] = {}
+        self._daily_request_buckets: dict[tuple[str, int], _DailyRequestBucket] = {}
 
     async def acquire(
         self,
@@ -192,11 +212,13 @@ class InMemoryCoordinator:
         model_family: str,
         model_limits: ModelLimitsLike,
         estimated_tokens: int,
+        model_name: str | None = None,
         job_id: str | None = None,
         timeout: float | None = None,
     ) -> Permit:
         family = validate_model_family(model_family)
         limits = normalize_model_limits(model_limits)
+        resolved_model_name = validate_model_name_for_limits(model_name, limits)
         tokens = validate_estimated_tokens(estimated_tokens)
         resolved_job_id = validate_job_id(job_id)
         submitted_at_us = self._clock.now_us()
@@ -234,6 +256,7 @@ class InMemoryCoordinator:
                         self._jobs[resolved_job_id] = _JobRecord(
                             job_id=resolved_job_id,
                             model_family=family,
+                            model_name=resolved_model_name,
                             limits=limits,
                             estimated_tokens=tokens,
                             submitted_at_us=submitted_at_us,
@@ -249,6 +272,16 @@ class InMemoryCoordinator:
 
                     retry_after_for_head_us = self._queue_poll_interval_us
                     if scheduler.queue and scheduler.queue[0] == resolved_job_id:
+                        daily_window = self._daily_request_window_locked(record)
+                        if isinstance(daily_window, DailyRequestLimitExceededError):
+                            self._transition_job_to_terminal_locked(
+                                record,
+                                now_us=now_us,
+                                state=JobState.FAILED,
+                                message=str(daily_window),
+                                rate_limited=False,
+                            )
+                            raise daily_window
                         if self._is_concurrency_saturated_locked(scheduler, record.limits):
                             retry_after_for_head_us = self._queue_poll_interval_us
                         else:
@@ -264,6 +297,8 @@ class InMemoryCoordinator:
                             )
                             retry_after_for_head_us = max(1, attempt.retry_after_us)
                             if attempt.admitted:
+                                if daily_window is not None:
+                                    self._record_daily_request_locked(record, window=daily_window)
                                 scheduler.queue.popleft()
                                 scheduler.adaptive.running_jobs += 1
                                 self._record_job_started_locked(record, now_us=now_us)
@@ -278,6 +313,7 @@ class InMemoryCoordinator:
                                     model_family=family,
                                     estimated_tokens=tokens,
                                     waited_seconds=record.waited_seconds(now_us),
+                                    model_name=record.model_name,
                                 )
                     elif scheduler.queue:
                         head_record = self._jobs[scheduler.queue[0]]
@@ -530,6 +566,15 @@ class InMemoryCoordinator:
         ]
         for family in stale_families:
             self._families.pop(family, None)
+
+        now_epoch_seconds = self._wall_clock.now_epoch_seconds()
+        expired_daily_buckets = [
+            key
+            for key, bucket in self._daily_request_buckets.items()
+            if now_epoch_seconds >= bucket.expires_at_epoch_seconds
+        ]
+        for key in expired_daily_buckets:
+            self._daily_request_buckets.pop(key, None)
         self._next_cleanup_us = now_us + self._cleanup_interval_us
 
     def _generate_job_id_locked(self) -> str:
@@ -655,6 +700,50 @@ class InMemoryCoordinator:
             return False
         return scheduler.adaptive.running_jobs >= max_concurrency
 
+    def _daily_request_window_locked(
+        self,
+        record: _JobRecord,
+    ) -> FixedWindow | DailyRequestLimitExceededError | None:
+        limit = record.limits.rpd
+        model_name = record.model_name
+        if limit is None or model_name is None:
+            return None
+
+        now_epoch_seconds = self._wall_clock.now_epoch_seconds()
+        window = fixed_window_for_epoch(now_epoch_seconds)
+        bucket = self._daily_request_buckets.get((model_name, window.window_id))
+        used_requests = 0 if bucket is None else bucket.used_requests
+        if used_requests < limit:
+            return window
+
+        return DailyRequestLimitExceededError(
+            model_name=model_name,
+            limit=limit,
+            retry_after_seconds=window.retry_after_seconds(
+                now_epoch_seconds=now_epoch_seconds,
+            ),
+        )
+
+    def _record_daily_request_locked(
+        self,
+        record: _JobRecord,
+        *,
+        window: FixedWindow,
+    ) -> None:
+        model_name = record.model_name
+        if model_name is None or record.limits.rpd is None:
+            return
+
+        key = (model_name, window.window_id)
+        bucket = self._daily_request_buckets.get(key)
+        if bucket is None:
+            bucket = _DailyRequestBucket(
+                expires_at_epoch_seconds=window.expires_at_epoch_seconds,
+            )
+            self._daily_request_buckets[key] = bucket
+        bucket.used_requests += 1
+        bucket.expires_at_epoch_seconds = window.expires_at_epoch_seconds
+
     def _settle_actual_tokens_locked(
         self,
         *,
@@ -672,6 +761,8 @@ class InMemoryCoordinator:
             tokens=abs(delta_tokens),
             effective_tpm=admission_costs.effective_tpm,
         )
+        if delta_cost_us == 0:
+            return
         if delta_tokens > 0:
             scheduler.shaper_state.token_next_free_us = (
                 max(scheduler.shaper_state.token_next_free_us, now_us) + delta_cost_us
@@ -760,12 +851,18 @@ class InMemoryCoordinator:
             scheduler.shaper_state.cooldown_until_us,
             now_us + max(costs.request_cost_us, costs.token_cost_us, retry_after_us),
         )
-        scheduler.shaper_state.request_next_free_us = (
-            max(scheduler.shaper_state.request_next_free_us, now_us) + costs.request_cost_us
-        )
-        scheduler.shaper_state.token_next_free_us = (
-            max(scheduler.shaper_state.token_next_free_us, now_us) + costs.token_cost_us
-        )
+        if costs.request_cost_us > 0:
+            scheduler.shaper_state.request_next_free_us = (
+                max(scheduler.shaper_state.request_next_free_us, now_us) + costs.request_cost_us
+            )
+        else:
+            scheduler.shaper_state.request_next_free_us = now_us
+        if costs.token_cost_us > 0:
+            scheduler.shaper_state.token_next_free_us = (
+                max(scheduler.shaper_state.token_next_free_us, now_us) + costs.token_cost_us
+            )
+        else:
+            scheduler.shaper_state.token_next_free_us = now_us
         scheduler.shaper_state.expires_at_us = compute_expires_at_us(
             now_us=now_us,
             request_next_free_us=scheduler.shaper_state.request_next_free_us,

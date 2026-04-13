@@ -7,7 +7,14 @@ import time
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Final, cast
 
-from .errors import AcquireTimeoutError, DuplicateJobError, JobNotFoundError, RateSemaphoreError
+from .clock import DEFAULT_DAILY_LIMIT_RETENTION_WINDOWS, DEFAULT_DAILY_LIMIT_WINDOW_SECONDS
+from .errors import (
+    AcquireTimeoutError,
+    DailyRequestLimitExceededError,
+    DuplicateJobError,
+    JobNotFoundError,
+    RateSemaphoreError,
+)
 from .types import (
     FamilyStatistics,
     JobState,
@@ -21,6 +28,7 @@ from .types import (
     validate_estimated_tokens,
     validate_job_id,
     validate_model_family,
+    validate_model_name_for_limits,
     validate_retry_after_seconds,
 )
 
@@ -43,37 +51,47 @@ local stats_key = KEYS[5]
 local registry_key = KEYS[6]
 
 local job_key_prefix = ARGV[1]
+local base_prefix = string.sub(job_key_prefix, 1, #job_key_prefix - 5)
 local family = ARGV[2]
 local family_digest = ARGV[3]
 local job_id = ARGV[4]
-local register_if_missing = ARGV[5] == '1'
-local estimated_tokens = tonumber(ARGV[6])
-local config_signature = ARGV[7]
-local config_rpm = tonumber(ARGV[8])
-local config_tpm = tonumber(ARGV[9])
-local config_max_concurrency = tonumber(ARGV[10]) or 0
-local config_burst_us = tonumber(ARGV[11])
-local config_idle_ttl_us = tonumber(ARGV[12])
-local config_utilization_fraction = tonumber(ARGV[13])
-local config_adaptive_range = tonumber(ARGV[14])
-local config_adjustment_step = tonumber(ARGV[15])
-local config_slow_job_ratio = tonumber(ARGV[16])
-local config_slow_job_penalty_count = tonumber(ARGV[17])
-local config_recovery_job_count = tonumber(ARGV[18])
-local poll_interval_us = tonumber(ARGV[19])
-local active_job_ttl_ms = tonumber(ARGV[20])
-local finished_job_ttl_ms = tonumber(ARGV[21])
-local family_registry_idle_ttl_ms = tonumber(ARGV[22])
+local model_name = ARGV[5]
+local model_digest = ARGV[6]
+local register_if_missing = ARGV[7] == '1'
+local estimated_tokens = tonumber(ARGV[8])
+local config_signature = ARGV[9]
+local config_rpm = tonumber(ARGV[10])
+local config_tpm = tonumber(ARGV[11])
+local config_rpd = tonumber(ARGV[12]) or 0
+local config_max_concurrency = tonumber(ARGV[13]) or 0
+local config_burst_us = tonumber(ARGV[14])
+local config_idle_ttl_us = tonumber(ARGV[15])
+local config_utilization_fraction = tonumber(ARGV[16])
+local config_adaptive_range = tonumber(ARGV[17])
+local config_adjustment_step = tonumber(ARGV[18])
+local config_slow_job_ratio = tonumber(ARGV[19])
+local config_slow_job_penalty_count = tonumber(ARGV[20])
+local config_recovery_job_count = tonumber(ARGV[21])
+local poll_interval_us = tonumber(ARGV[22])
+local active_job_ttl_ms = tonumber(ARGV[23])
+local finished_job_ttl_ms = tonumber(ARGV[24])
+local family_registry_idle_ttl_ms = tonumber(ARGV[25])
+local daily_limit_window_seconds = tonumber(ARGV[26])
+local daily_limit_retention_windows = tonumber(ARGV[27])
 
 local time_parts = redis.call('TIME')
+local now_epoch_seconds = tonumber(time_parts[1])
 local now_us = (tonumber(time_parts[1]) * 1000000) + tonumber(time_parts[2])
 
 local function compute_request_cost_us(effective_rpm)
+    if not effective_rpm or effective_rpm <= 0 then
+        return 0
+    end
     return math.max(1, math.ceil(60000000 / effective_rpm))
 end
 
 local function compute_token_cost_us(tokens, effective_tpm)
-    if tokens <= 0 then
+    if tokens <= 0 or not effective_tpm or effective_tpm <= 0 then
         return 0
     end
     return math.max(1, math.ceil((60000000 * tokens) / effective_tpm))
@@ -82,6 +100,42 @@ end
 local function compute_expires_at_us(request_next_free_us, token_next_free_us, burst_us, idle_ttl_us)
     local drain_horizon_us = math.max(request_next_free_us, token_next_free_us) + burst_us
     return math.max(now_us + idle_ttl_us, drain_horizon_us + 1000000)
+end
+
+local function compute_daily_counter_ttl_ms(retry_after_us)
+    local retention_ms = math.max(0, daily_limit_retention_windows - 1)
+    retention_ms = retention_ms * daily_limit_window_seconds * 1000
+    return math.max(1, math.ceil(retry_after_us / 1000) + retention_ms)
+end
+
+local function daily_quota_state()
+    if config_rpd <= 0 then
+        return nil
+    end
+
+    local window_id = math.floor(now_epoch_seconds / daily_limit_window_seconds)
+    local window_end_epoch_seconds = (window_id + 1) * daily_limit_window_seconds
+    local retry_after_us = math.max(1, (window_end_epoch_seconds * 1000000) - now_us)
+    local counter_key = base_prefix .. ':rpd:' .. model_digest .. ':' .. window_id
+    local used_requests = tonumber(redis.call('GET', counter_key)) or 0
+    return {
+        counter_key,
+        used_requests,
+        retry_after_us,
+        compute_daily_counter_ttl_ms(retry_after_us),
+    }
+end
+
+local function consume_daily_quota(state)
+    if not state then
+        return
+    end
+
+    redis.call('INCR', state[1])
+    local ttl_ms = redis.call('PTTL', state[1])
+    if ttl_ms < 0 then
+        redis.call('PEXPIRE', state[1], state[4])
+    end
 end
 
 local function clamp_multiplier(candidate)
@@ -140,8 +194,8 @@ local function init_family_if_needed()
             'HSET',
             family_key,
             'config_signature', config_signature,
-            'config_rpm', config_rpm,
-            'config_tpm', config_tpm,
+            'config_rpm', config_rpm or '',
+            'config_tpm', config_tpm or '',
             'config_max_concurrency', config_max_concurrency,
             'config_burst_us', config_burst_us,
             'config_idle_ttl_us', config_idle_ttl_us,
@@ -223,12 +277,24 @@ local function compute_admission(tokens)
     local request_next_free_us = tonumber(redis.call('HGET', family_key, 'request_next_free_us')) or 0
     local token_next_free_us = tonumber(redis.call('HGET', family_key, 'token_next_free_us')) or 0
     local cooldown_until_us = tonumber(redis.call('HGET', family_key, 'cooldown_until_us')) or 0
-    local effective_rpm = config_rpm * config_utilization_fraction * adaptive_multiplier
-    local effective_tpm = config_tpm * config_utilization_fraction * adaptive_multiplier
+    local effective_rpm = 0
+    if config_rpm and config_rpm > 0 then
+        effective_rpm = config_rpm * config_utilization_fraction * adaptive_multiplier
+    end
+    local effective_tpm = 0
+    if config_tpm and config_tpm > 0 then
+        effective_tpm = config_tpm * config_utilization_fraction * adaptive_multiplier
+    end
     local request_cost_us = compute_request_cost_us(effective_rpm)
     local token_cost_us = compute_token_cost_us(tokens, effective_tpm)
-    local request_ready_us = math.max(now_us, request_next_free_us - config_burst_us)
-    local token_ready_us = math.max(now_us, token_next_free_us - config_burst_us)
+    local request_ready_us = now_us
+    if request_cost_us > 0 then
+        request_ready_us = math.max(now_us, request_next_free_us - config_burst_us)
+    end
+    local token_ready_us = now_us
+    if token_cost_us > 0 then
+        token_ready_us = math.max(now_us, token_next_free_us - config_burst_us)
+    end
     local allowed_at_us = math.max(request_ready_us, token_ready_us, cooldown_until_us)
 
     return {
@@ -267,6 +333,8 @@ if not current_state then
         job_key,
         'family', family,
         'family_digest', family_digest,
+        'model_name', model_name,
+        'model_digest', model_digest,
         'estimated_tokens', estimated_tokens,
         'submitted_at_us', now_us,
         'state', 'queued',
@@ -289,8 +357,9 @@ if not current_state then
     current_state = 'queued'
 else
     local stored_family = redis.call('HGET', job_key, 'family')
+    local stored_model_name = redis.call('HGET', job_key, 'model_name') or ''
     local stored_estimated_tokens = tonumber(redis.call('HGET', job_key, 'estimated_tokens')) or 0
-    if stored_family ~= family or stored_estimated_tokens ~= estimated_tokens then
+    if stored_family ~= family or stored_model_name ~= model_name or stored_estimated_tokens ~= estimated_tokens then
         return { 'error', 'duplicate_job' }
     end
 
@@ -335,6 +404,36 @@ if head_job_id ~= job_id then
     }
 end
 
+local daily_state = daily_quota_state()
+if daily_state and daily_state[2] >= config_rpd then
+    local failure_message = (
+        'daily request limit reached for model_name=' .. model_name
+        .. ' (limit=' .. tostring(config_rpd) .. '); retry after '
+        .. string.format('%.3f', daily_state[3] / 1000000)
+        .. 's'
+    )
+    redis.call('ZREM', queue_key, job_id)
+    redis.call(
+        'HSET',
+        job_key,
+        'state', 'failed',
+        'finished_at_us', now_us,
+        'actual_tokens', '',
+        'failure_message', failure_message,
+        'expires_at_us', now_us + (finished_job_ttl_ms * 1000)
+    )
+    redis.call('HSET', stats_key, 'family', family, 'family_digest', family_digest)
+    redis.call('HINCRBY', stats_key, 'failed_jobs', 1)
+    redis.call('PEXPIRE', job_key, finished_job_ttl_ms)
+    refresh_family_ttl_ms(config_idle_ttl_us)
+    return {
+        'daily_limited',
+        tostring(daily_state[3]),
+        tostring(config_rpd),
+        model_name,
+    }
+end
+
 local admission = compute_admission(estimated_tokens)
 if concurrency_blocked() or admission[7] > now_us then
     refresh_family_ttl_ms(config_idle_ttl_us)
@@ -347,8 +446,14 @@ end
 
 local submitted_at_us = tonumber(redis.call('HGET', job_key, 'submitted_at_us')) or now_us
 local waited_us = math.max(0, now_us - submitted_at_us)
-local request_next_free_us = math.max(admission[2], now_us) + admission[4]
-local token_next_free_us = math.max(admission[3], now_us) + admission[5]
+local request_next_free_us = now_us
+if admission[4] > 0 then
+    request_next_free_us = math.max(admission[2], now_us) + admission[4]
+end
+local token_next_free_us = now_us
+if admission[5] > 0 then
+    token_next_free_us = math.max(admission[3], now_us) + admission[5]
+end
 local expires_at_us = compute_expires_at_us(
     request_next_free_us,
     token_next_free_us,
@@ -364,6 +469,7 @@ redis.call(
     'expires_at_us', expires_at_us,
     'adaptive_multiplier', admission[1]
 )
+consume_daily_quota(daily_state)
 redis.call('ZREM', queue_key, job_id)
 redis.call('ZADD', running_key, now_us + (active_job_ttl_ms * 1000), job_id)
 redis.call(
@@ -438,7 +544,7 @@ local registry_key = base_prefix .. ':family_registry:' .. family_digest
 local job_key_prefix = base_prefix .. ':job:'
 
 local function compute_token_cost_us(tokens, effective_tpm)
-    if tokens <= 0 then
+    if tokens <= 0 or not effective_tpm or effective_tpm <= 0 then
         return 0
     end
     return math.max(1, math.ceil((60000000 * tokens) / effective_tpm))
@@ -545,10 +651,12 @@ local function status_payload(state, queue_position, actual_tokens, running_jobs
     local finished_at_us = empty_to_number(redis.call('HGET', job_key, 'finished_at_us'))
     local marker_us = started_at_us or finished_at_us or now_us
     local waited_us = math.max(0, marker_us - submitted_at_us)
+    local model_name = empty_to_nil(redis.call('HGET', job_key, 'model_name'))
     local estimated_tokens = tonumber(redis.call('HGET', job_key, 'estimated_tokens')) or 0
     return {
         'status',
         family,
+        model_name or '',
         tostring(estimated_tokens),
         state,
         queue_position and tostring(queue_position) or '',
@@ -621,8 +729,8 @@ end
 
 local estimated_tokens = tonumber(redis.call('HGET', job_key, 'estimated_tokens')) or 0
 local started_at_us = tonumber(redis.call('HGET', job_key, 'started_at_us')) or now_us
-local admission_effective_tpm = tonumber(redis.call('HGET', job_key, 'admission_effective_tpm')) or 1.0
-local admission_request_cost_us = tonumber(redis.call('HGET', job_key, 'admission_request_cost_us')) or 1
+local admission_effective_tpm = tonumber(redis.call('HGET', job_key, 'admission_effective_tpm')) or 0
+local admission_request_cost_us = tonumber(redis.call('HGET', job_key, 'admission_request_cost_us')) or 0
 local admission_token_cost_us = tonumber(redis.call('HGET', job_key, 'admission_token_cost_us')) or 0
 local admission_burst_us = tonumber(redis.call('HGET', job_key, 'admission_burst_us')) or 0
 local admission_idle_ttl_us = tonumber(redis.call('HGET', job_key, 'admission_idle_ttl_us')) or 300000000
@@ -631,10 +739,12 @@ local runtime_us = math.max(0, now_us - started_at_us)
 local delta_tokens = actual_tokens - estimated_tokens
 if delta_tokens ~= 0 then
     local delta_cost_us = compute_token_cost_us(math.abs(delta_tokens), admission_effective_tpm)
-    if delta_tokens > 0 then
-        token_next_free_us = math.max(token_next_free_us, now_us) + delta_cost_us
-    else
-        token_next_free_us = math.max(now_us, token_next_free_us - delta_cost_us)
+    if delta_cost_us > 0 then
+        if delta_tokens > 0 then
+            token_next_free_us = math.max(token_next_free_us, now_us) + delta_cost_us
+        else
+            token_next_free_us = math.max(now_us, token_next_free_us - delta_cost_us)
+        end
     end
 end
 
@@ -648,8 +758,16 @@ if rate_limited then
     end
     local cooldown_penalty_us = math.max(admission_request_cost_us, admission_token_cost_us, retry_after_us)
     cooldown_until_us = math.max(cooldown_until_us, now_us + cooldown_penalty_us)
-    request_next_free_us = math.max(request_next_free_us, now_us) + admission_request_cost_us
-    token_next_free_us = math.max(token_next_free_us, now_us) + admission_token_cost_us
+    if admission_request_cost_us > 0 then
+        request_next_free_us = math.max(request_next_free_us, now_us) + admission_request_cost_us
+    else
+        request_next_free_us = now_us
+    end
+    if admission_token_cost_us > 0 then
+        token_next_free_us = math.max(token_next_free_us, now_us) + admission_token_cost_us
+    else
+        token_next_free_us = now_us
+    end
     if failure_message == '' then
         failure_message = 'rate limited'
     end
@@ -840,6 +958,7 @@ local state = redis.call('HGET', job_key, 'state') or 'failed'
 local submitted_at_us = tonumber(redis.call('HGET', job_key, 'submitted_at_us')) or now_us
 local started_at_us = redis.call('HGET', job_key, 'started_at_us')
 local finished_at_us = redis.call('HGET', job_key, 'finished_at_us')
+local model_name = redis.call('HGET', job_key, 'model_name')
 local estimated_tokens = tonumber(redis.call('HGET', job_key, 'estimated_tokens')) or 0
 local actual_tokens = redis.call('HGET', job_key, 'actual_tokens')
 local failure_message = redis.call('HGET', job_key, 'failure_message')
@@ -865,6 +984,7 @@ end
 return {
     'status',
     family,
+    model_name or '',
     tostring(estimated_tokens),
     state,
     queue_position,
@@ -1011,6 +1131,8 @@ class RedisCoordinator:
         self._active_job_ttl_ms = int(active_job_ttl_seconds * 1_000)
         self._lease_refresh_interval_seconds = lease_refresh_interval_seconds
         self._family_registry_idle_ttl_ms = int(family_registry_idle_ttl_seconds * 1_000)
+        self._daily_limit_window_seconds = DEFAULT_DAILY_LIMIT_WINDOW_SECONDS
+        self._daily_limit_retention_windows = DEFAULT_DAILY_LIMIT_RETENTION_WINDOWS
         self._statistics_cache_ttl_ns = int(statistics_cache_ttl_seconds * 1_000_000_000)
         self._statistics_cache_deadline_ns = 0
         self._statistics_cache: StatisticsSnapshot | None = None
@@ -1065,14 +1187,17 @@ class RedisCoordinator:
         model_family: str,
         model_limits: ModelLimitsLike,
         estimated_tokens: int,
+        model_name: str | None = None,
         job_id: str | None = None,
         timeout: float | None = None,
     ) -> Permit:
         family = validate_model_family(model_family)
         limits = normalize_model_limits(model_limits)
+        resolved_model_name = validate_model_name_for_limits(model_name, limits)
         tokens = validate_estimated_tokens(estimated_tokens)
         resolved_job_id = validate_job_id(job_id) or self._new_job_id()
         family_digest = self._family_digest(family)
+        model_digest = self._model_digest(resolved_model_name)
         family_key, queue_key, running_key = self._family_keys_from_digest(family_digest)
         job_key = self._job_key(resolved_job_id)
         job_registered = False
@@ -1094,6 +1219,8 @@ class RedisCoordinator:
                         family=family,
                         family_digest=family_digest,
                         job_id=resolved_job_id,
+                        model_name=resolved_model_name,
+                        model_digest=model_digest,
                         register_if_missing=not job_registered,
                         estimated_tokens=tokens,
                         limits=limits,
@@ -1114,6 +1241,7 @@ class RedisCoordinator:
                         model_family=family,
                         estimated_tokens=tokens,
                         waited_seconds=waited_seconds,
+                        model_name=resolved_model_name,
                     )
 
                 if action == "wait":
@@ -1136,6 +1264,14 @@ class RedisCoordinator:
                         raise AcquireTimeoutError(timeout_message)
                     await asyncio.sleep(sleep_us / 1_000_000)
                     continue
+
+                if action == "daily_limited":
+                    self._invalidate_statistics_cache()
+                    raise DailyRequestLimitExceededError(
+                        model_name=self._decode_required_str(payload[3]),
+                        limit=self._decode_optional_int(payload[2]),
+                        retry_after_seconds=self._decode_int(payload[1]) / 1_000_000,
+                    )
 
                 if action == "error":
                     self._raise_script_error(
@@ -1413,6 +1549,8 @@ class RedisCoordinator:
         family: str,
         family_digest: str,
         job_id: str,
+        model_name: str | None,
+        model_digest: str,
         register_if_missing: bool,
         estimated_tokens: int,
         limits: ModelLimits,
@@ -1422,11 +1560,14 @@ class RedisCoordinator:
             family,
             family_digest,
             job_id,
+            model_name or "",
+            model_digest,
             "1" if register_if_missing else "0",
             str(estimated_tokens),
             self._limit_signature(limits),
-            self._format_float(limits.rpm),
-            self._format_float(limits.tpm),
+            self._format_optional_float(limits.rpm),
+            self._format_optional_float(limits.tpm),
+            "" if limits.rpd is None else str(limits.rpd),
             "0" if limits.max_concurrency is None else str(limits.max_concurrency),
             str(int(limits.burst_seconds * 1_000_000)),
             str(int(limits.idle_ttl_seconds * 1_000_000)),
@@ -1440,13 +1581,16 @@ class RedisCoordinator:
             str(self._active_job_ttl_ms),
             str(self._finished_job_ttl_ms),
             str(self._family_registry_idle_ttl_ms),
+            str(self._daily_limit_window_seconds),
+            str(self._daily_limit_retention_windows),
         ]
 
     def _limit_signature(self, limits: ModelLimits) -> str:
         return "|".join(
             [
-                self._format_float(limits.rpm),
-                self._format_float(limits.tpm),
+                self._format_optional_float(limits.rpm),
+                self._format_optional_float(limits.tpm),
+                "" if limits.rpd is None else str(limits.rpd),
                 "0" if limits.max_concurrency is None else str(limits.max_concurrency),
                 self._format_float(limits.burst_seconds),
                 self._format_float(limits.idle_ttl_seconds),
@@ -1478,6 +1622,11 @@ class RedisCoordinator:
     def _family_digest(self, model_family: str) -> str:
         return hashlib.blake2b(model_family.encode("utf-8"), digest_size=12).hexdigest()
 
+    def _model_digest(self, model_name: str | None) -> str:
+        if model_name is None:
+            return ""
+        return hashlib.blake2b(model_name.encode("utf-8"), digest_size=12).hexdigest()
+
     def _job_key(self, job_id: str) -> str:
         return f"{self._job_key_prefix}{job_id}"
 
@@ -1489,14 +1638,15 @@ class RedisCoordinator:
         return JobStatus(
             job_id=job_id,
             model_family=self._decode_required_str(payload[1]),
-            estimated_tokens=self._decode_int(payload[2]),
-            state=JobState(self._decode_required_str(payload[3])),
-            queue_position=self._decode_optional_int(payload[4]),
-            waited_seconds=self._decode_int(payload[5]) / 1_000_000,
-            actual_tokens=self._decode_optional_int(payload[6]),
-            running_jobs_in_family=self._decode_int(payload[7]),
-            adaptive_multiplier=self._decode_float(payload[8]),
-            failure_message=self._decode_optional_str(payload[9]),
+            estimated_tokens=self._decode_int(payload[3]),
+            state=JobState(self._decode_required_str(payload[4])),
+            queue_position=self._decode_optional_int(payload[5]),
+            waited_seconds=self._decode_int(payload[6]) / 1_000_000,
+            actual_tokens=self._decode_optional_int(payload[7]),
+            running_jobs_in_family=self._decode_int(payload[8]),
+            adaptive_multiplier=self._decode_float(payload[9]),
+            failure_message=self._decode_optional_str(payload[10]),
+            model_name=self._decode_optional_str(payload[2]),
         )
 
     def _raise_script_error(
@@ -1567,6 +1717,11 @@ class RedisCoordinator:
 
     def _format_float(self, value: float) -> str:
         return format(value, ".17g")
+
+    def _format_optional_float(self, value: float | None) -> str:
+        if value is None:
+            return ""
+        return self._format_float(value)
 
     async def _scan_keys(self, pattern: str) -> list[str]:
         cursor = 0

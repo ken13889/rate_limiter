@@ -7,6 +7,7 @@ import uuid
 import pytest
 
 from model_rate_semaphore import (
+    DailyRequestLimitExceededError,
     DuplicateJobError,
     JobState,
     RateSemaphore,
@@ -102,6 +103,58 @@ async def test_redis_status_and_release_are_visible_across_clients(
     final_status = await limiter_one.get_job_status("redis-job")
     assert final_status.state is JobState.COMPLETED
     assert final_status.actual_tokens == 120
+
+
+@pytest.mark.asyncio
+async def test_redis_none_tpm_disables_token_shaping_but_keeps_rpm(
+    redis_limiters: tuple[RateSemaphore, RateSemaphore, str, object],
+) -> None:
+    limiter_one, limiter_two, _, _ = redis_limiters
+
+    first = await limiter_one.wait(
+        model_family="gpt-5",
+        model_limits={"RPM": 60, "TPM": None},
+        estimated_tokens=3_000,
+        job_id="redis-none-tpm-1",
+    )
+    second = await limiter_two.wait(
+        model_family="gpt-5",
+        model_limits={"RPM": 60, "TPM": None},
+        estimated_tokens=3_000,
+        job_id="redis-none-tpm-2",
+    )
+
+    assert first.waited_seconds == pytest.approx(0.0, abs=0.15)
+    assert second.waited_seconds == pytest.approx(1.0, rel=0.35, abs=0.2)
+
+    await limiter_one.release(first.job_id, actual_tokens=3_000)
+    await limiter_two.release(second.job_id, actual_tokens=3_000)
+
+
+@pytest.mark.asyncio
+async def test_redis_none_rpm_disables_request_shaping_but_keeps_tpm(
+    redis_limiters: tuple[RateSemaphore, RateSemaphore, str, object],
+) -> None:
+    limiter_one, limiter_two, _, _ = redis_limiters
+
+    first = await limiter_one.wait(
+        model_family="gpt-5",
+        model_limits={"RPM": None, "TPM": 6_000},
+        estimated_tokens=100,
+        job_id="redis-none-rpm-1",
+    )
+    second = await limiter_two.wait(
+        model_family="gpt-5",
+        model_limits={"RPM": None, "TPM": 6_000},
+        estimated_tokens=100,
+        job_id="redis-none-rpm-2",
+    )
+
+    assert first.waited_seconds == pytest.approx(0.0, abs=0.15)
+    assert second.waited_seconds == pytest.approx(1.0, rel=0.35, abs=0.2)
+
+    await limiter_one.release(first.job_id, actual_tokens=100)
+    await limiter_two.release(second.job_id, actual_tokens=100)
 
 
 @pytest.mark.asyncio
@@ -327,6 +380,47 @@ async def test_redis_rate_limited_release_honors_retry_after_seconds(
 
     assert second.waited_seconds == pytest.approx(0.35, rel=0.35, abs=0.15)
     await limiter_two.release(second.job_id, actual_tokens=1)
+
+
+@pytest.mark.asyncio
+async def test_redis_rpd_is_scoped_per_model_across_clients(
+    redis_limiters: tuple[RateSemaphore, RateSemaphore, str, object],
+) -> None:
+    limiter_one, limiter_two, _, _ = redis_limiters
+    limits = {"RPM": 10_000, "TPM": 1_000_000, "RPD": 1}
+
+    first = await limiter_one.wait(
+        model_family="google:gemini",
+        model_name="gemini-2.5-pro",
+        model_limits=limits,
+        estimated_tokens=1,
+        job_id="redis-rpd-first",
+    )
+    assert first.model_name == "gemini-2.5-pro"
+    await limiter_one.release(first.job_id, actual_tokens=1)
+
+    with pytest.raises(DailyRequestLimitExceededError):
+        await limiter_two.wait(
+            model_family="google:gemini",
+            model_name="gemini-2.5-pro",
+            model_limits=limits,
+            estimated_tokens=1,
+            job_id="redis-rpd-exhausted",
+        )
+
+    failed_status = await limiter_one.get_job_status("redis-rpd-exhausted")
+    assert failed_status.state is JobState.FAILED
+    assert failed_status.model_name == "gemini-2.5-pro"
+
+    other_model = await limiter_two.wait(
+        model_family="google:gemini",
+        model_name="gemini-2.5-flash",
+        model_limits=limits,
+        estimated_tokens=1,
+        job_id="redis-rpd-other-model",
+    )
+    assert other_model.model_name == "gemini-2.5-flash"
+    await limiter_two.release(other_model.job_id, actual_tokens=1)
 
 
 @pytest.mark.asyncio

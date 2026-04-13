@@ -8,6 +8,7 @@ It is designed for workloads that need smooth request-per-minute (RPM) and token
 
 - FIFO queueing per model family in both backends
 - RPM and TPM shaping with smooth per-second pacing
+- optional RPD enforcement per model via `model_name`
 - no burst behavior by default, with optional `burst_seconds`
 - `wait()` plus explicit `release()` for accurate post-call token settlement
 - async context manager support through `acquire()` and `slot()`
@@ -34,6 +35,7 @@ For each model family the coordinator tracks:
 - the next time a request may start according to TPM
 - a FIFO queue of waiting jobs
 - family-local adaptive pacing state
+- optional UTC-day request counters keyed by `model_name` when `RPD` is configured
 
 Only the queue head can consume capacity, which preserves order within a family while still allowing unrelated families to progress independently.
 
@@ -100,6 +102,14 @@ Use the provider family or deployment bucket you actually want to control, for e
 - `gpt-5-nano`
 - `openai:gpt-5-mini`
 - `google:gemini-2.5-flash-lite`
+
+### Model name for RPD
+
+`model_name` is the provider model identifier for daily quotas.
+
+You only need to pass it when `model_limits` includes `RPD` or `rpd`. In that case the limiter keeps a separate UTC-day request counter per `model_name`, not per `model_family`.
+
+When a model exhausts its daily budget, `wait()`, `acquire()`, and `run()` raise `DailyRequestLimitExceededError` immediately instead of holding the family queue open until the next day. Daily counters are retained for multiple windows so they do not disappear right at rollover.
 
 ### Estimated tokens versus actual tokens
 
@@ -320,10 +330,13 @@ except AcquireTimeoutError:
 
 You can pass either a `ModelLimits` instance or a mapping.
 
+`RPM`, `TPM`, and `RPD` are each optional. If a field is omitted or set to `None`, that dimension is disabled and the limiter does not track or charge usage for it.
+
 Supported mapping keys:
 
 - `RPM` or `rpm`
 - `TPM` or `tpm`
+- `RPD` or `rpd`
 - `burst_seconds`
 - `idle_ttl_seconds`
 - `utilization_fraction`
@@ -339,6 +352,7 @@ Example:
 limits = {
     "RPM": 500,
     "TPM": 200_000,
+    "RPD": 50_000,
     "burst_seconds": 0.0,
     "idle_ttl_seconds": 300.0,
     "utilization_fraction": 0.95,
@@ -354,6 +368,7 @@ What each knob does:
 
 - `RPM`: request budget per minute
 - `TPM`: token budget per minute
+- `RPD`: request budget per UTC day for one `model_name`; once exhausted, new admissions for that model fail fast until the next day
 - `burst_seconds`: how much short-term credit the shaper may use before forcing wait time; keep this at `0.0` for the steadiest and cheapest production behavior unless you explicitly need short bursts
 - `idle_ttl_seconds`: how long an inactive family may stay resident before cleanup
 - `utilization_fraction`: reserve headroom below the raw provider limit
@@ -362,6 +377,14 @@ What each knob does:
 - `slow_job_ratio_threshold`: how much slower than baseline a job must be to count as degraded
 - `slow_job_penalty_count`: degraded jobs needed before the family is slowed down
 - `recovery_job_count`: healthy jobs needed before the family recovers toward the ceiling
+
+Examples of disabled dimensions:
+
+```python
+token_only_limits = {"RPM": None, "TPM": 200_000}
+request_only_limits = {"RPM": 500, "TPM": None}
+fully_open_limits = {"RPM": None, "TPM": None, "RPD": None}
+```
 
 ## Statistics
 

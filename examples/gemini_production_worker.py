@@ -27,6 +27,8 @@ PROMPT = os.getenv("GEMINI_PROMPT", "Write a short haiku about steady traffic.")
 MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "800"))
 RPM = float(os.getenv("GOOGLE_RPM", os.getenv("GEMINI_RPM", "500")))
 TPM = float(os.getenv("GOOGLE_TPM", os.getenv("GEMINI_TPM", "200000")))
+RPD_TEXT = os.getenv("GOOGLE_RPD", os.getenv("GEMINI_RPD", "")).strip()
+RPD = None if not RPD_TEXT else int(RPD_TEXT)
 UTILIZATION_FRACTION = float(os.getenv("GEMINI_UTILIZATION_FRACTION", "0.9"))
 REQUEST_OVERHEAD_TOKENS = max(0, int(os.getenv("GEMINI_REQUEST_OVERHEAD_TOKENS", "256")))
 PROMPT_ESTIMATE_MULTIPLIER = max(
@@ -52,6 +54,8 @@ def _model_limits() -> dict[str, float | int]:
         "TPM": TPM,
         "utilization_fraction": UTILIZATION_FRACTION,
     }
+    if RPD is not None:
+        limits["RPD"] = RPD
     if MAX_CONCURRENCY_FRACTION > 0.0:
         limits["max_concurrency"] = max(1, math.ceil(RPM * MAX_CONCURRENCY_FRACTION))
     return limits
@@ -95,6 +99,7 @@ async def call_gemini(
         model_family=MODEL_FAMILY,
         model_limits=_model_limits(),
         estimated_tokens=estimated_tokens,
+        model_name=MODEL,
         job_id=job_id,
         retry_policy=RETRY_POLICY,
         operation=lambda: client.aio.models.generate_content(
