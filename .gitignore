@@ -1,15 +1,41 @@
-/.pytest_cache/
-/dist/
-/build/
-/benchmark_results/
-/src/*.egg-info/
-/__pycache__/
-**/__pycache__/
+# Local environment
+.env
+.env.*
+!.env.example
+
+# Python bytecode and caches
+__pycache__/
 *.py[cod]
 *.pyo
 *.pyd
-.coverage
+
+# Tooling caches
 .mypy_cache/
+.pytest_cache/
 .ruff_cache/
+.tox/
+.nox/
+
+# Virtual environments
 .venv/
 venv/
+env/
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+
+# Test and coverage output
+.coverage
+.coverage.*
+htmlcov/
+
+# Logs
+*.log
+
+# Editor and OS files
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

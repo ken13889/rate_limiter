@@ -1,0 +1,20 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["prometheus:9090"]
+
+  - job_name: model-rate-semaphore-demo
+    static_configs:
+      - targets: ["observability-demo:8000"]
+
+  - job_name: model-rate-semaphore-production
+    static_configs:
+      - targets: ["production-service:8001"]
+
+  - job_name: alloy
+    static_configs:
+      - targets: ["alloy:12345"]

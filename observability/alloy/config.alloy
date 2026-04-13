@@ -1,0 +1,127 @@
+logging {
+  level  = "info"
+  format = "logfmt"
+}
+
+loki.write "local" {
+  endpoint {
+    name                = "local-loki"
+    url                 = "http://loki:3100/loki/api/v1/push"
+    batch_wait          = "1s"
+    batch_size          = "1MiB"
+    min_backoff_period  = "500ms"
+    max_backoff_period  = "30s"
+    max_backoff_retries = 20
+    remote_timeout      = "10s"
+    retry_on_http_429   = true
+  }
+}
+
+loki.process "model_rate_semaphore_apps" {
+  forward_to = [loki.write.local.receiver]
+
+  stage.json {
+    expressions = {
+      timestamp    = "timestamp",
+      level        = "level",
+      event        = "event",
+      service_name = "service_name",
+      model_family = "model_family",
+      state        = "state",
+      trace_id     = "trace_id",
+    }
+  }
+
+  stage.timestamp {
+    source = "timestamp"
+    format = "RFC3339"
+  }
+
+  stage.labels {
+    values = {
+      service_name = "",
+      level        = "",
+      event        = "",
+      model_family = "",
+      state        = "",
+    }
+  }
+}
+
+loki.source.file "model_rate_semaphore_apps" {
+  targets = [
+    {
+      __path__ = "/var/log/model-rate-semaphore/*.log",
+      job      = "model-rate-semaphore",
+    },
+  ]
+  forward_to = [loki.process.model_rate_semaphore_apps.receiver]
+
+  file_match {
+    enabled     = true
+    sync_period = "5s"
+  }
+
+  file_watch {
+    min_poll_frequency = "250ms"
+    max_poll_frequency = "2s"
+  }
+}
+
+otelcol.receiver.otlp "default" {
+  grpc {
+    endpoint = "0.0.0.0:4317"
+  }
+
+  http {
+    endpoint = "0.0.0.0:4318"
+  }
+
+  output {
+    traces = [otelcol.processor.memory_limiter.default.input]
+  }
+}
+
+otelcol.processor.memory_limiter "default" {
+  check_interval = "1s"
+  limit          = "128MiB"
+  spike_limit    = "32MiB"
+
+  output {
+    traces = [otelcol.processor.batch.default.input]
+  }
+}
+
+otelcol.processor.batch "default" {
+  timeout             = "1s"
+  send_batch_size     = 512
+  send_batch_max_size = 1024
+
+  output {
+    traces = [otelcol.exporter.otlp.tempo.input]
+  }
+}
+
+otelcol.exporter.otlp "tempo" {
+  client {
+    endpoint = "tempo:4317"
+
+    tls {
+      insecure             = true
+      insecure_skip_verify = true
+    }
+  }
+
+  retry_on_failure {
+    enabled          = true
+    initial_interval = "1s"
+    max_interval     = "10s"
+    max_elapsed_time = "0s"
+  }
+
+  sending_queue {
+    enabled       = true
+    num_consumers = 4
+    queue_size    = 512
+  }
+}
