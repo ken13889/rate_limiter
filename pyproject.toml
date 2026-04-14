@@ -3,70 +3,52 @@ requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [project]
-name = "model-rate-semaphore"
+name = "essential-rate-limiter"
 version = "0.1.0"
-description = "Async, no-burst RPM/TPM shaping with in-memory and Redis backends."
+description = "Redis-first distributed rate limiter with priority queues and busy ETA rejection."
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.10"
 license = { text = "MIT" }
-keywords = [
-  "asyncio",
-  "rate-limiter",
-  "redis",
-  "openai",
-  "throttling",
-  "semaphore"
-]
+license-files = ["LICENSE"]
+keywords = ["asyncio", "openai", "queueing", "rate-limiter", "redis"]
 classifiers = [
   "Development Status :: 4 - Beta",
+  "Framework :: AsyncIO",
   "Intended Audience :: Developers",
   "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
-  "Topic :: Internet",
-  "Topic :: Software Development :: Libraries :: Python Modules",
-  "Typing :: Typed"
+  "Topic :: Software Development :: Libraries",
 ]
-dependencies = []
+dependencies = [
+  "redis>=5.0",
+]
 
 [project.optional-dependencies]
-redis = [
-  "redis>=5.0"
-]
-observability = [
-  "opentelemetry-api>=1.28",
-  "opentelemetry-exporter-otlp-proto-grpc>=1.28",
-  "opentelemetry-sdk>=1.28",
-  "prometheus-client>=0.20"
-]
 dev = [
-  "google-genai>=1.72",
   "mypy>=1.11",
-  "opentelemetry-api>=1.28",
-  "opentelemetry-exporter-otlp-proto-grpc>=1.28",
-  "opentelemetry-sdk>=1.28",
-  "prometheus-client>=0.20",
   "pytest>=8.3",
   "pytest-asyncio>=0.24",
-  "redis>=5.0",
-  "ruff>=0.6"
+  "ruff>=0.6",
 ]
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/model_rate_semaphore"]
+[project.urls]
+Repository = "https://github.com/KenKAUST/rate_limiter"
+Issues = "https://github.com/KenKAUST/rate_limiter/issues"
 
 [tool.hatch.build.targets.sdist]
 include = [
-  "/src",
-  "/tests",
-  "/examples",
-  "/README.md",
   "/LICENSE",
-  "/docker-compose.yml",
-  "/pyproject.toml"
+  "/README.md",
+  "/src/essential_rate_limiter",
 ]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/essential_rate_limiter"]
 
 [tool.pytest.ini_options]
 addopts = "-q"
@@ -75,20 +57,16 @@ pythonpath = ["src"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py312"
+target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "ASYNC", "RUF"]
-ignore = ["ASYNC109"]
 
 [tool.ruff.lint.per-file-ignores]
-"src/model_rate_semaphore/redis_backend.py" = ["E501"]
+"src/essential_rate_limiter/redis_backend.py" = ["E501"]
 
 [tool.mypy]
-python_version = "3.12"
-warn_return_any = true
-warn_unused_configs = true
-disallow_untyped_defs = true
+python_version = "3.10"
 strict = true
 mypy_path = "src"
-packages = ["model_rate_semaphore"]
+packages = ["essential_rate_limiter"]
