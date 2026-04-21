@@ -18,7 +18,13 @@ from .errors import (
     ModelBusyError,
     RateLimiterError,
 )
-from .types import LeaseInfo, ModelSnapshot, QueueEstimate, QueuePriority
+from .types import (
+    CompletionFeedback,
+    LeaseInfo,
+    ModelSnapshot,
+    QueueEstimate,
+    QueuePriority,
+)
 
 if TYPE_CHECKING:
     from redis.asyncio.client import Redis
@@ -27,6 +33,18 @@ else:  # pragma: no cover
 
 
 LOGGER = logging.getLogger("essential_rate_limiter")
+
+ADAPTIVE_INITIAL_RPM = 30.0
+ADAPTIVE_MIN_RPM = 2.0
+ADAPTIVE_MAX_RPM = 600.0
+ADAPTIVE_DEFAULT_MS_PER_TOKEN = 25.0
+ADAPTIVE_DEFAULT_OUTPUT_TOKENS = 256.0
+ADAPTIVE_MIN_SERVICE_SECONDS = 1.0
+ADAPTIVE_EWMA_WEIGHT = 0.2
+ADAPTIVE_SUCCESS_GAIN = 1.03
+ADAPTIVE_RATE_LIMIT_FACTOR = 0.8
+ADAPTIVE_SLOWDOWN_TOLERANCE = 1.15
+ADAPTIVE_SLOWDOWN_FLOOR = 0.6
 
 
 def _observe_background_task(
@@ -658,6 +676,856 @@ return { "estimate", caller_eta_ms, position, priority_depth, standard_depth }
 """
 
 
+ADAPTIVE_ACQUIRE_LUA = r"""
+local state_key = KEYS[1]
+local priority_key = KEYS[2]
+local standard_key = KEYS[3]
+local queued_lease_key = KEYS[4]
+local running_key = KEYS[5]
+
+local job_prefix = ARGV[1]
+local model = ARGV[2]
+local job_id = ARGV[3]
+local estimated_tokens = tonumber(ARGV[4])
+local priority_flag = ARGV[5]
+local config_signature = ARGV[6]
+local idle_ttl_ms = tonumber(ARGV[7])
+local queued_lease_ms = tonumber(ARGV[8])
+local running_lease_ms = tonumber(ARGV[9])
+local busy_threshold_ms = tonumber(ARGV[10])
+local min_poll_ms = tonumber(ARGV[11])
+local max_poll_ms = tonumber(ARGV[12])
+local reaper_batch_size = tonumber(ARGV[13])
+local initial_rpm = tonumber(ARGV[14])
+local min_rpm = tonumber(ARGV[15])
+local max_rpm = tonumber(ARGV[16])
+local default_ms_per_token = tonumber(ARGV[17])
+local default_avg_output_tokens = tonumber(ARGV[18])
+local min_service_ms = tonumber(ARGV[19])
+
+local time_parts = redis.call("TIME")
+local now_ms = (tonumber(time_parts[1]) * 1000) + math.floor(tonumber(time_parts[2]) / 1000)
+local effective_idle_ttl_ms = idle_ttl_ms
+
+local function refresh_ttls()
+    redis.call("PEXPIRE", state_key, effective_idle_ttl_ms)
+    redis.call("PEXPIRE", priority_key, effective_idle_ttl_ms)
+    redis.call("PEXPIRE", standard_key, effective_idle_ttl_ms)
+    redis.call("PEXPIRE", queued_lease_key, effective_idle_ttl_ms)
+    redis.call("PEXPIRE", running_key, effective_idle_ttl_ms)
+end
+
+local function queue_key_for_priority(flag)
+    if flag == "1" then
+        return priority_key
+    end
+    return standard_key
+end
+
+local function remove_from_queued(candidate_job_id)
+    local candidate_job_key = job_prefix .. candidate_job_id
+    redis.call("ZREM", priority_key, candidate_job_id)
+    redis.call("ZREM", standard_key, candidate_job_id)
+    redis.call("ZREM", queued_lease_key, candidate_job_id)
+    local state = redis.call("HGET", candidate_job_key, "state")
+    if state ~= "running" then
+        redis.call("DEL", candidate_job_key)
+    end
+end
+
+local function remove_from_running(candidate_job_id)
+    local candidate_job_key = job_prefix .. candidate_job_id
+    redis.call("ZREM", running_key, candidate_job_id)
+    local state = redis.call("HGET", candidate_job_key, "state")
+    if state ~= "queued" then
+        redis.call("DEL", candidate_job_key)
+    end
+end
+
+local function queued_job_is_live(candidate_job_id)
+    local candidate_job_key = job_prefix .. candidate_job_id
+    local state = redis.call("HGET", candidate_job_key, "state")
+    if state ~= "queued" then
+        return false
+    end
+    local lease_deadline = tonumber(redis.call("ZSCORE", queued_lease_key, candidate_job_id))
+    if not lease_deadline or lease_deadline <= now_ms then
+        return false
+    end
+    return true
+end
+
+local function running_job_is_live(candidate_job_id)
+    local candidate_job_key = job_prefix .. candidate_job_id
+    local state = redis.call("HGET", candidate_job_key, "state")
+    if state ~= "running" then
+        return false
+    end
+    local lease_deadline = tonumber(redis.call("ZSCORE", running_key, candidate_job_id))
+    if not lease_deadline or lease_deadline <= now_ms then
+        return false
+    end
+    return true
+end
+
+local function reap_expired_queued()
+    while true do
+        local expired = redis.call("ZRANGEBYSCORE", queued_lease_key, "-inf", now_ms, "LIMIT", 0, reaper_batch_size)
+        if #expired == 0 then
+            return
+        end
+        for _, expired_job_id in ipairs(expired) do
+            remove_from_queued(expired_job_id)
+        end
+        if #expired < reaper_batch_size then
+            return
+        end
+    end
+end
+
+local function reap_expired_running()
+    while true do
+        local expired = redis.call("ZRANGEBYSCORE", running_key, "-inf", now_ms, "LIMIT", 0, reaper_batch_size)
+        if #expired == 0 then
+            return
+        end
+        for _, expired_job_id in ipairs(expired) do
+            remove_from_running(expired_job_id)
+        end
+        if #expired < reaper_batch_size then
+            return
+        end
+    end
+end
+
+local function normalize_queue(queue_key)
+    while true do
+        local head_job_id = redis.call("ZRANGE", queue_key, 0, 0)[1]
+        if not head_job_id then
+            return
+        end
+        if queued_job_is_live(head_job_id) then
+            return
+        end
+        remove_from_queued(head_job_id)
+    end
+end
+
+local function has_active_entries()
+    return redis.call("ZCARD", priority_key) > 0
+        or redis.call("ZCARD", standard_key) > 0
+        or redis.call("ZCARD", running_key) > 0
+end
+
+local function stored_idle_ttl_ms()
+    local stored = tonumber(redis.call("HGET", state_key, "idle_ttl_ms"))
+    if stored and stored > 0 then
+        return stored
+    end
+    return idle_ttl_ms
+end
+
+local function init_state()
+    local active_entries = has_active_entries()
+    local existing_signature = redis.call("HGET", state_key, "config_signature")
+    if existing_signature and existing_signature ~= config_signature then
+        if active_entries then
+            effective_idle_ttl_ms = stored_idle_ttl_ms()
+            return "config_mismatch"
+        end
+        redis.call("DEL", state_key)
+    end
+
+    if redis.call("EXISTS", state_key) == 0 then
+        if active_entries then
+            return "state_missing"
+        end
+        effective_idle_ttl_ms = idle_ttl_ms
+        redis.call(
+            "HSET",
+            state_key,
+            "model", model,
+            "mode", "adaptive",
+            "config_signature", config_signature,
+            "idle_ttl_ms", effective_idle_ttl_ms,
+            "request_next_free_ms", 0,
+            "token_next_free_ms", 0,
+            "day_next_free_ms", 0,
+            "queue_seq", 0,
+            "adaptive_rpm", initial_rpm,
+            "adaptive_avg_ms_per_token", default_ms_per_token,
+            "adaptive_avg_output_tokens", default_avg_output_tokens
+        )
+    else
+        if active_entries then
+            effective_idle_ttl_ms = stored_idle_ttl_ms()
+        else
+            effective_idle_ttl_ms = idle_ttl_ms
+            redis.call("HSET", state_key, "idle_ttl_ms", effective_idle_ttl_ms)
+        end
+        if not redis.call("HGET", state_key, "adaptive_rpm") then
+            redis.call("HSET", state_key, "adaptive_rpm", initial_rpm)
+        end
+        if not redis.call("HGET", state_key, "adaptive_avg_ms_per_token") then
+            redis.call("HSET", state_key, "adaptive_avg_ms_per_token", default_ms_per_token)
+        end
+        if not redis.call("HGET", state_key, "adaptive_avg_output_tokens") then
+            redis.call("HSET", state_key, "adaptive_avg_output_tokens", default_avg_output_tokens)
+        end
+        if not redis.call("HGET", state_key, "mode") then
+            redis.call("HSET", state_key, "mode", "adaptive")
+        end
+    end
+    return "ok"
+end
+
+local function ensure_queued()
+    local job_key = job_prefix .. job_id
+    local state = redis.call("HGET", job_key, "state")
+    if not state then
+        local seq = redis.call("HINCRBY", state_key, "queue_seq", 1)
+        redis.call(
+            "HSET",
+            job_key,
+            "model", model,
+            "estimated_tokens", estimated_tokens,
+            "priority", priority_flag,
+            "submitted_at_ms", now_ms,
+            "state", "queued",
+            "seq", seq
+        )
+        redis.call("ZADD", queue_key_for_priority(priority_flag), seq, job_id)
+        redis.call("ZADD", queued_lease_key, now_ms + queued_lease_ms, job_id)
+        redis.call("PEXPIRE", job_key, queued_lease_ms + 1000)
+        return seq
+    end
+
+    local stored_model = redis.call("HGET", job_key, "model")
+    local stored_tokens = tonumber(redis.call("HGET", job_key, "estimated_tokens")) or 0
+    local stored_priority = redis.call("HGET", job_key, "priority")
+    if stored_model ~= model or stored_tokens ~= estimated_tokens or stored_priority ~= priority_flag then
+        return "duplicate"
+    end
+    if state == "running" then
+        return "duplicate"
+    end
+
+    local seq = tonumber(redis.call("HGET", job_key, "seq")) or redis.call("HINCRBY", state_key, "queue_seq", 1)
+    redis.call("HSET", job_key, "seq", seq, "state", "queued")
+    redis.call("ZADD", queue_key_for_priority(priority_flag), seq, job_id)
+    redis.call("ZADD", queued_lease_key, now_ms + queued_lease_ms, job_id)
+    redis.call("PEXPIRE", job_key, queued_lease_ms + 1000)
+    return seq
+end
+
+local function get_ahead_jobs()
+    local ahead_ids = {}
+    if priority_flag == "1" then
+        local rank = redis.call("ZRANK", priority_key, job_id)
+        if not rank then
+            return nil
+        end
+        if rank and rank > 0 then
+            local members = redis.call("ZRANGE", priority_key, 0, rank - 1)
+            for _, member in ipairs(members) do
+                if queued_job_is_live(member) then
+                    table.insert(ahead_ids, member)
+                else
+                    remove_from_queued(member)
+                end
+            end
+        end
+        return ahead_ids
+    end
+
+    local priority_members = redis.call("ZRANGE", priority_key, 0, -1)
+    for _, member in ipairs(priority_members) do
+        if queued_job_is_live(member) then
+            table.insert(ahead_ids, member)
+        else
+            remove_from_queued(member)
+        end
+    end
+
+    local rank = redis.call("ZRANK", standard_key, job_id)
+    if not rank then
+        return nil
+    end
+    if rank and rank > 0 then
+        local members = redis.call("ZRANGE", standard_key, 0, rank - 1)
+        for _, member in ipairs(members) do
+            if queued_job_is_live(member) then
+                table.insert(ahead_ids, member)
+            else
+                remove_from_queued(member)
+            end
+        end
+    end
+    return ahead_ids
+end
+
+local function adaptive_rpm()
+    local value = tonumber(redis.call("HGET", state_key, "adaptive_rpm"))
+    if not value or value <= 0 then
+        return initial_rpm
+    end
+    return math.max(min_rpm, math.min(max_rpm, value))
+end
+
+local function average_ms_per_token()
+    local value = tonumber(redis.call("HGET", state_key, "adaptive_avg_ms_per_token"))
+    if not value or value <= 0 then
+        return default_ms_per_token
+    end
+    return value
+end
+
+local function average_output_tokens()
+    local value = tonumber(redis.call("HGET", state_key, "adaptive_avg_output_tokens"))
+    if not value or value <= 0 then
+        return default_avg_output_tokens
+    end
+    return value
+end
+
+local function request_interval_ms()
+    return math.max(1, math.ceil(60000 / adaptive_rpm()))
+end
+
+local function expected_service_ms(tokens)
+    local normalized_tokens = math.max(1, tokens or 0)
+    return math.max(min_service_ms, math.ceil(average_ms_per_token() * normalized_tokens))
+end
+
+local function average_job_duration_ms()
+    return math.max(min_service_ms, math.ceil(average_ms_per_token() * average_output_tokens()))
+end
+
+local function slot_limit()
+    return math.max(1, math.ceil((adaptive_rpm() * average_job_duration_ms()) / 60000))
+end
+
+local function predicted_running_release(job_id_to_check)
+    local job_key = job_prefix .. job_id_to_check
+    local expected_duration_ms = tonumber(redis.call("HGET", job_key, "expected_duration_ms"))
+    if not expected_duration_ms or expected_duration_ms <= 0 then
+        expected_duration_ms = expected_service_ms(tonumber(redis.call("HGET", job_key, "estimated_tokens")) or 0)
+    end
+    local started_at_ms = tonumber(redis.call("HGET", job_key, "started_at_ms")) or now_ms
+    local expected_finish_ms = tonumber(redis.call("HGET", job_key, "expected_finish_ms")) or (started_at_ms + expected_duration_ms)
+    if expected_finish_ms > now_ms then
+        return expected_finish_ms
+    end
+    local overtime_ms = now_ms - expected_finish_ms
+    local extension_ms = math.max(min_service_ms, math.min(expected_duration_ms, overtime_ms))
+    return now_ms + extension_ms
+end
+
+local function build_slot_times()
+    local releases = {}
+    local members = redis.call("ZRANGE", running_key, 0, -1)
+    for _, member in ipairs(members) do
+        if running_job_is_live(member) then
+            table.insert(releases, predicted_running_release(member))
+        else
+            remove_from_running(member)
+        end
+    end
+
+    table.sort(releases)
+
+    local limit = slot_limit()
+    local slot_times = {}
+    if #releases >= limit then
+        local start_index = (#releases - limit) + 1
+        for i = start_index, #releases do
+            table.insert(slot_times, releases[i])
+        end
+        return slot_times
+    end
+
+    for _, release_ms in ipairs(releases) do
+        table.insert(slot_times, release_ms)
+    end
+    while #slot_times < limit do
+        table.insert(slot_times, now_ms)
+    end
+    table.sort(slot_times)
+    return slot_times
+end
+
+local function next_slot_index(slot_times)
+    local best_index = 1
+    local best_time = slot_times[1]
+    for i = 2, #slot_times do
+        if slot_times[i] < best_time then
+            best_time = slot_times[i]
+            best_index = i
+        end
+    end
+    return best_index, best_time
+end
+
+local function simulate_eta(ahead_ids)
+    local request_at = math.max(now_ms, tonumber(redis.call("HGET", state_key, "request_next_free_ms")) or 0)
+    local request_interval = request_interval_ms()
+    local slot_times = build_slot_times()
+
+    for _, ahead_job_id in ipairs(ahead_ids) do
+        if not queued_job_is_live(ahead_job_id) then
+            remove_from_queued(ahead_job_id)
+        else
+            local slot_index, slot_ready_at = next_slot_index(slot_times)
+            local ahead_tokens = tonumber(redis.call("HGET", job_prefix .. ahead_job_id, "estimated_tokens")) or 0
+            local start_ms = math.max(now_ms, request_at, slot_ready_at)
+            request_at = start_ms + request_interval
+            slot_times[slot_index] = start_ms + expected_service_ms(ahead_tokens)
+        end
+    end
+
+    local slot_index, slot_ready_at = next_slot_index(slot_times)
+    local caller_service_ms = expected_service_ms(estimated_tokens)
+    local caller_start_ms = math.max(now_ms, request_at, slot_ready_at)
+    local caller_eta_ms = math.max(0, caller_start_ms - now_ms)
+    return caller_eta_ms, request_at, slot_index, slot_ready_at, caller_service_ms
+end
+
+reap_expired_queued()
+reap_expired_running()
+normalize_queue(priority_key)
+normalize_queue(standard_key)
+
+local init_state_result = init_state()
+if init_state_result ~= "ok" then
+    if init_state_result == "config_mismatch" then
+        refresh_ttls()
+    end
+    return { "error", init_state_result }
+end
+
+local queued = ensure_queued()
+if queued == "duplicate" then
+    refresh_ttls()
+    return { "error", "duplicate_job" }
+end
+
+local priority_depth = redis.call("ZCARD", priority_key)
+local standard_depth = redis.call("ZCARD", standard_key)
+local ahead_ids = get_ahead_jobs()
+local position = nil
+if ahead_ids then
+    position = #ahead_ids + 1
+end
+local caller_eta_ms, request_at, slot_index, slot_ready_at, caller_service_ms = simulate_eta(ahead_ids or {})
+
+if caller_eta_ms > busy_threshold_ms then
+    local job_key = job_prefix .. job_id
+    redis.call("ZREM", priority_key, job_id)
+    redis.call("ZREM", standard_key, job_id)
+    redis.call("ZREM", queued_lease_key, job_id)
+    redis.call("DEL", job_key)
+    refresh_ttls()
+    return { "busy", caller_eta_ms, position or "", priority_depth, standard_depth }
+end
+
+local effective_head = redis.call("ZRANGE", priority_key, 0, 0)[1]
+if not effective_head then
+    effective_head = redis.call("ZRANGE", standard_key, 0, 0)[1]
+end
+
+if effective_head ~= job_id or caller_eta_ms > 0 then
+    refresh_ttls()
+    local sleep_ms = math.min(max_poll_ms, math.max(min_poll_ms, math.min(math.max(caller_eta_ms, min_poll_ms), math.floor(queued_lease_ms / 2))))
+    return { "wait", sleep_ms, caller_eta_ms, position or "", priority_depth, standard_depth }
+end
+
+local job_key = job_prefix .. job_id
+local start_ms = math.max(now_ms, request_at, slot_ready_at)
+redis.call("HSET", state_key, "request_next_free_ms", start_ms + request_interval_ms())
+
+redis.call("ZREM", priority_key, job_id)
+redis.call("ZREM", standard_key, job_id)
+redis.call("ZREM", queued_lease_key, job_id)
+redis.call("ZADD", running_key, now_ms + running_lease_ms, job_id)
+redis.call(
+    "HSET",
+    job_key,
+    "state", "running",
+    "started_at_ms", now_ms,
+    "expected_duration_ms", caller_service_ms,
+    "expected_finish_ms", start_ms + caller_service_ms
+)
+redis.call("PEXPIRE", job_key, running_lease_ms + 1000)
+refresh_ttls()
+
+local submitted_at_ms = tonumber(redis.call("HGET", job_key, "submitted_at_ms")) or now_ms
+local admitted_priority_depth = priority_depth
+local admitted_standard_depth = standard_depth
+if priority_flag == "1" then
+    admitted_priority_depth = math.max(0, admitted_priority_depth - 1)
+else
+    admitted_standard_depth = math.max(0, admitted_standard_depth - 1)
+end
+return { "admitted", math.max(0, now_ms - submitted_at_ms), admitted_priority_depth, admitted_standard_depth }
+"""
+
+
+ADAPTIVE_ESTIMATE_LUA = r"""
+local state_key = KEYS[1]
+local priority_key = KEYS[2]
+local standard_key = KEYS[3]
+local queued_lease_key = KEYS[4]
+local running_key = KEYS[5]
+
+local job_prefix = ARGV[1]
+local model = ARGV[2]
+local estimated_tokens = tonumber(ARGV[3])
+local priority_flag = ARGV[4]
+local config_signature = ARGV[5]
+local busy_threshold_ms = tonumber(ARGV[6])
+local initial_rpm = tonumber(ARGV[7])
+local min_rpm = tonumber(ARGV[8])
+local max_rpm = tonumber(ARGV[9])
+local default_ms_per_token = tonumber(ARGV[10])
+local default_avg_output_tokens = tonumber(ARGV[11])
+local min_service_ms = tonumber(ARGV[12])
+
+local time_parts = redis.call("TIME")
+local now_ms = (tonumber(time_parts[1]) * 1000) + math.floor(tonumber(time_parts[2]) / 1000)
+
+local function queued_job_is_live(job_id)
+    local job_key = job_prefix .. job_id
+    local state = redis.call("HGET", job_key, "state")
+    if state ~= "queued" then
+        return false
+    end
+    local lease_deadline = tonumber(redis.call("ZSCORE", queued_lease_key, job_id))
+    if not lease_deadline or lease_deadline <= now_ms then
+        return false
+    end
+    return true
+end
+
+local function running_job_is_live(job_id)
+    local job_key = job_prefix .. job_id
+    local state = redis.call("HGET", job_key, "state")
+    if state ~= "running" then
+        return false
+    end
+    local lease_deadline = tonumber(redis.call("ZSCORE", running_key, job_id))
+    if not lease_deadline or lease_deadline <= now_ms then
+        return false
+    end
+    return true
+end
+
+local function collect_live_members(queue_key)
+    local live_members = {}
+    local members = redis.call("ZRANGE", queue_key, 0, -1)
+    for _, member in ipairs(members) do
+        if queued_job_is_live(member) then
+            table.insert(live_members, member)
+        end
+    end
+    return live_members
+end
+
+local function has_live_running_jobs()
+    local members = redis.call("ZRANGE", running_key, 0, -1)
+    for _, member in ipairs(members) do
+        if running_job_is_live(member) then
+            return true
+        end
+    end
+    return false
+end
+
+local function adaptive_rpm(ignore_state)
+    if ignore_state then
+        return initial_rpm
+    end
+    local value = tonumber(redis.call("HGET", state_key, "adaptive_rpm"))
+    if not value or value <= 0 then
+        return initial_rpm
+    end
+    return math.max(min_rpm, math.min(max_rpm, value))
+end
+
+local function average_ms_per_token(ignore_state)
+    if ignore_state then
+        return default_ms_per_token
+    end
+    local value = tonumber(redis.call("HGET", state_key, "adaptive_avg_ms_per_token"))
+    if not value or value <= 0 then
+        return default_ms_per_token
+    end
+    return value
+end
+
+local function average_output_tokens(ignore_state)
+    if ignore_state then
+        return default_avg_output_tokens
+    end
+    local value = tonumber(redis.call("HGET", state_key, "adaptive_avg_output_tokens"))
+    if not value or value <= 0 then
+        return default_avg_output_tokens
+    end
+    return value
+end
+
+local function request_interval_ms(ignore_state)
+    return math.max(1, math.ceil(60000 / adaptive_rpm(ignore_state)))
+end
+
+local function expected_service_ms(tokens, ignore_state)
+    local normalized_tokens = math.max(1, tokens or 0)
+    return math.max(min_service_ms, math.ceil(average_ms_per_token(ignore_state) * normalized_tokens))
+end
+
+local function average_job_duration_ms(ignore_state)
+    return math.max(min_service_ms, math.ceil(average_ms_per_token(ignore_state) * average_output_tokens(ignore_state)))
+end
+
+local function slot_limit(ignore_state)
+    return math.max(1, math.ceil((adaptive_rpm(ignore_state) * average_job_duration_ms(ignore_state)) / 60000))
+end
+
+local function predicted_running_release(job_id_to_check, ignore_state)
+    local job_key = job_prefix .. job_id_to_check
+    local expected_duration_ms = tonumber(redis.call("HGET", job_key, "expected_duration_ms"))
+    if not expected_duration_ms or expected_duration_ms <= 0 then
+        expected_duration_ms = expected_service_ms(tonumber(redis.call("HGET", job_key, "estimated_tokens")) or 0, ignore_state)
+    end
+    local started_at_ms = tonumber(redis.call("HGET", job_key, "started_at_ms")) or now_ms
+    local expected_finish_ms = tonumber(redis.call("HGET", job_key, "expected_finish_ms")) or (started_at_ms + expected_duration_ms)
+    if expected_finish_ms > now_ms then
+        return expected_finish_ms
+    end
+    local overtime_ms = now_ms - expected_finish_ms
+    local extension_ms = math.max(min_service_ms, math.min(expected_duration_ms, overtime_ms))
+    return now_ms + extension_ms
+end
+
+local function build_slot_times(ignore_state)
+    local releases = {}
+    local members = redis.call("ZRANGE", running_key, 0, -1)
+    for _, member in ipairs(members) do
+        if running_job_is_live(member) then
+            table.insert(releases, predicted_running_release(member, ignore_state))
+        end
+    end
+    table.sort(releases)
+
+    local limit = slot_limit(ignore_state)
+    local slot_times = {}
+    if #releases >= limit then
+        local start_index = (#releases - limit) + 1
+        for i = start_index, #releases do
+            table.insert(slot_times, releases[i])
+        end
+        return slot_times
+    end
+
+    for _, release_ms in ipairs(releases) do
+        table.insert(slot_times, release_ms)
+    end
+    while #slot_times < limit do
+        table.insert(slot_times, now_ms)
+    end
+    table.sort(slot_times)
+    return slot_times
+end
+
+local function next_slot_index(slot_times)
+    local best_index = 1
+    local best_time = slot_times[1]
+    for i = 2, #slot_times do
+        if slot_times[i] < best_time then
+            best_time = slot_times[i]
+            best_index = i
+        end
+    end
+    return best_index, best_time
+end
+
+local live_priority = collect_live_members(priority_key)
+local live_standard = collect_live_members(standard_key)
+local existing_signature = redis.call("HGET", state_key, "config_signature")
+local ignore_state = false
+local state_exists = redis.call("EXISTS", state_key) == 1
+
+if not state_exists then
+    if #live_priority > 0 or #live_standard > 0 or has_live_running_jobs() then
+        return { "error", "state_missing" }
+    end
+    ignore_state = true
+end
+
+if existing_signature and existing_signature ~= config_signature then
+    if #live_priority > 0 or #live_standard > 0 or has_live_running_jobs() then
+        return { "error", "config_mismatch" }
+    end
+    ignore_state = true
+end
+
+local ahead_ids = {}
+for _, member in ipairs(live_priority) do
+    table.insert(ahead_ids, member)
+end
+if priority_flag ~= "1" then
+    for _, member in ipairs(live_standard) do
+        table.insert(ahead_ids, member)
+    end
+end
+
+local priority_depth = #live_priority
+local standard_depth = #live_standard
+local position = priority_depth + 1
+if priority_flag ~= "1" then
+    position = priority_depth + standard_depth + 1
+end
+
+local request_at = now_ms
+if not ignore_state then
+    request_at = math.max(now_ms, tonumber(redis.call("HGET", state_key, "request_next_free_ms")) or 0)
+end
+local request_interval = request_interval_ms(ignore_state)
+local slot_times = build_slot_times(ignore_state)
+for _, ahead_job_id in ipairs(ahead_ids) do
+    local slot_index, slot_ready_at = next_slot_index(slot_times)
+    local ahead_tokens = tonumber(redis.call("HGET", job_prefix .. ahead_job_id, "estimated_tokens")) or 0
+    local start_ms = math.max(now_ms, request_at, slot_ready_at)
+    request_at = start_ms + request_interval
+    slot_times[slot_index] = start_ms + expected_service_ms(ahead_tokens, ignore_state)
+end
+
+local _, slot_ready_at = next_slot_index(slot_times)
+local caller_start_ms = math.max(now_ms, request_at, slot_ready_at)
+local caller_eta_ms = math.max(0, caller_start_ms - now_ms)
+if caller_eta_ms > busy_threshold_ms then
+    return { "busy", caller_eta_ms, position, priority_depth, standard_depth }
+end
+
+return { "estimate", caller_eta_ms, position, priority_depth, standard_depth }
+"""
+
+
+COMPLETE_LUA = r"""
+local state_key = KEYS[1]
+local priority_key = KEYS[2]
+local standard_key = KEYS[3]
+local queued_lease_key = KEYS[4]
+local running_key = KEYS[5]
+
+local job_prefix = ARGV[1]
+local job_id = ARGV[2]
+local status = ARGV[3]
+local output_tokens = tonumber(ARGV[4])
+local elapsed_ms = tonumber(ARGV[5])
+local ewma_weight = tonumber(ARGV[6])
+local min_rpm = tonumber(ARGV[7])
+local max_rpm = tonumber(ARGV[8])
+local success_gain = tonumber(ARGV[9])
+local rate_limit_factor = tonumber(ARGV[10])
+local slowdown_tolerance = tonumber(ARGV[11])
+local slowdown_floor = tonumber(ARGV[12])
+
+local job_key = job_prefix .. job_id
+local job_state = redis.call("HGET", job_key, "state")
+if not job_state then
+    return { "missing" }
+end
+
+local function state_mode()
+    local mode = redis.call("HGET", state_key, "mode")
+    if mode then
+        return mode
+    end
+    local signature = redis.call("HGET", state_key, "config_signature")
+    if signature and string.sub(signature, 1, 8) == "adaptive" then
+        return "adaptive"
+    end
+    return "fixed"
+end
+
+local function update_adaptive_state()
+    if redis.call("EXISTS", state_key) == 0 then
+        return
+    end
+    if state_mode() ~= "adaptive" then
+        return
+    end
+    if job_state ~= "running" then
+        return
+    end
+
+    local current_rpm = tonumber(redis.call("HGET", state_key, "adaptive_rpm")) or min_rpm
+    current_rpm = math.max(min_rpm, math.min(max_rpm, current_rpm))
+    local estimated_tokens = tonumber(redis.call("HGET", job_key, "estimated_tokens")) or 0
+    local expected_duration_ms = tonumber(redis.call("HGET", job_key, "expected_duration_ms")) or 0
+
+    if status == "success" then
+        local observed_tokens = output_tokens
+        if not observed_tokens or observed_tokens <= 0 then
+            observed_tokens = math.max(1, estimated_tokens)
+        end
+        local observed_ms_per_token = math.max(1, elapsed_ms / observed_tokens)
+        local current_avg_ms_per_token = tonumber(redis.call("HGET", state_key, "adaptive_avg_ms_per_token")) or observed_ms_per_token
+        if current_avg_ms_per_token <= 0 then
+            current_avg_ms_per_token = observed_ms_per_token
+        end
+        local next_avg_ms_per_token = (current_avg_ms_per_token * (1 - ewma_weight)) + (observed_ms_per_token * ewma_weight)
+
+        local current_avg_output_tokens = tonumber(redis.call("HGET", state_key, "adaptive_avg_output_tokens")) or observed_tokens
+        if current_avg_output_tokens <= 0 then
+            current_avg_output_tokens = observed_tokens
+        end
+        local next_avg_output_tokens = (current_avg_output_tokens * (1 - ewma_weight)) + (observed_tokens * ewma_weight)
+
+        local next_rpm = math.min(max_rpm, current_rpm * success_gain)
+        if expected_duration_ms > 0 and elapsed_ms > (expected_duration_ms * slowdown_tolerance) then
+            local penalty = expected_duration_ms / elapsed_ms
+            penalty = math.max(slowdown_floor, math.min(1.0, penalty))
+            next_rpm = math.max(min_rpm, current_rpm * penalty)
+        end
+
+        redis.call(
+            "HSET",
+            state_key,
+            "adaptive_avg_ms_per_token", next_avg_ms_per_token,
+            "adaptive_avg_output_tokens", next_avg_output_tokens,
+            "adaptive_rpm", next_rpm
+        )
+        return
+    end
+
+    if status == "rate_limited" then
+        local throttled_rpm = math.max(min_rpm, current_rpm * rate_limit_factor)
+        redis.call("HSET", state_key, "adaptive_rpm", throttled_rpm)
+        local time_parts = redis.call("TIME")
+        local now_ms = (tonumber(time_parts[1]) * 1000) + math.floor(tonumber(time_parts[2]) / 1000)
+        local request_interval_ms = math.max(1, math.ceil(60000 / throttled_rpm))
+        local existing_next_free_ms = tonumber(redis.call("HGET", state_key, "request_next_free_ms")) or 0
+        redis.call(
+            "HSET",
+            state_key,
+            "request_next_free_ms",
+            math.max(existing_next_free_ms, now_ms + request_interval_ms)
+        )
+    end
+end
+
+update_adaptive_state()
+
+redis.call("ZREM", priority_key, job_id)
+redis.call("ZREM", standard_key, job_id)
+redis.call("ZREM", queued_lease_key, job_id)
+redis.call("ZREM", running_key, job_id)
+redis.call("DEL", job_key)
+return { "completed" }
+"""
+
+
 CANCEL_LUA = r"""
 local priority_key = KEYS[1]
 local standard_key = KEYS[2]
@@ -877,10 +1745,13 @@ class RedisLease:
     _released: bool = False
     _lost: bool = False
     _heartbeat_task: asyncio.Task[None] | None = None
+    _complete_task: asyncio.Task[bool] | None = None
+    _complete_task_observed: bool = False
     _release_task: asyncio.Task[bool] | None = None
     _release_task_observed: bool = False
     _release_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _stop_heartbeat: asyncio.Event = field(default_factory=asyncio.Event)
+    _started_monotonic: float = field(default_factory=time.monotonic)
 
     def _cleanup_retry_delays(self) -> tuple[float, ...]:
         max_retry_window_seconds = min(2.0, self.backend.settings.running_lease_seconds / 2)
@@ -991,6 +1862,64 @@ class RedisLease:
             extra={"job_id": self.info.job_id, "model": self.info.model},
         )
 
+    def _feedback_with_elapsed(
+        self,
+        feedback: CompletionFeedback | None,
+    ) -> CompletionFeedback:
+        if feedback is not None and feedback.elapsed_seconds is not None:
+            return feedback
+        elapsed_seconds = max(0.0, time.monotonic() - self._started_monotonic)
+        if feedback is None:
+            return CompletionFeedback(elapsed_seconds=elapsed_seconds)
+        return CompletionFeedback(
+            status=feedback.status,
+            output_tokens=feedback.output_tokens,
+            elapsed_seconds=elapsed_seconds,
+        )
+
+    async def _complete_once(self, feedback: CompletionFeedback | None) -> bool:
+        complete_method = getattr(self.backend, "complete", None)
+        if complete_method is None:
+            completed = await self.backend.release(self.info.job_id, model=self.info.model)
+        else:
+            completed = await complete_method(
+                self.info.job_id,
+                model=self.info.model,
+                feedback=self._feedback_with_elapsed(feedback),
+            )
+        if not completed:
+            self._lost = True
+            self._released = True
+            raise self._lease_lost_error()
+
+        self._released = True
+        return True
+
+    def _track_complete_task(self, complete_task: asyncio.Task[bool]) -> asyncio.Task[bool]:
+        self._complete_task = complete_task
+        self._complete_task_observed = False
+
+        def _clear_complete_task(completed_task: asyncio.Task[bool]) -> None:
+            if self._complete_task is completed_task:
+                self._complete_task = None
+                self._complete_task_observed = False
+
+        complete_task.add_done_callback(_clear_complete_task)
+        return complete_task
+
+    def _observe_complete_task_after_cancellation(
+        self,
+        complete_task: asyncio.Task[bool],
+    ) -> None:
+        if self._complete_task_observed:
+            return
+        self._complete_task_observed = True
+        _observe_background_task(
+            complete_task,
+            failure_message="lease completion failed after caller cancellation",
+            extra={"job_id": self.info.job_id, "model": self.info.model},
+        )
+
     @property
     def job_id(self) -> str:
         return self.info.job_id
@@ -1010,6 +1939,47 @@ class RedisLease:
     @property
     def lost(self) -> bool:
         return self._lost
+
+    async def complete(self, feedback: CompletionFeedback | None = None) -> bool:
+        async with self._release_lock:
+            if self._released:
+                return False
+
+            complete_task = self._complete_task
+            if complete_task is not None and complete_task.done():
+                self._complete_task = None
+                self._complete_task_observed = False
+                complete_task = None
+
+            if self._lost:
+                self._released = True
+                await self._stop_heartbeat_task()
+                raise self._lease_lost_error()
+
+            if complete_task is None:
+                await self._stop_heartbeat_task()
+                complete_task = self._track_complete_task(
+                    asyncio.create_task(
+                        self._complete_once(feedback),
+                        name=f"essential-rate-limiter-complete-{self.info.job_id}",
+                    )
+                )
+
+            try:
+                return await asyncio.shield(complete_task)
+            except asyncio.CancelledError:
+                if complete_task.done() and complete_task.cancelled():
+                    self._complete_task = None
+                    self._complete_task_observed = False
+                    if not self._released and not self._lost:
+                        self.start_heartbeat()
+                else:
+                    self._observe_complete_task_after_cancellation(complete_task)
+                raise
+            except BaseException:
+                if not self._released and not self._lost:
+                    self.start_heartbeat()
+                raise
 
     async def release(self) -> bool:
         async with self._release_lock:
@@ -1052,6 +2022,32 @@ class RedisLease:
                     self.start_heartbeat()
                 raise
 
+    async def cleanup_complete(self, feedback: CompletionFeedback | None = None) -> bool:
+        async with self._release_lock:
+            if self._released:
+                return False
+            if self._lost:
+                self._released = True
+                await self._stop_heartbeat_task()
+                raise self._lease_lost_error()
+
+            await self._stop_heartbeat_task()
+            last_error: Exception | None = None
+            for delay_seconds in (0.0, *self._cleanup_retry_delays()):
+                if delay_seconds > 0:
+                    await asyncio.sleep(delay_seconds)
+                try:
+                    return await self._complete_once(feedback)
+                except LeaseLostError:
+                    raise
+                except Exception as exc:
+                    last_error = exc
+                    continue
+
+            if last_error is None:
+                raise RateLimiterError("cleanup completion failed without an exception")
+            raise last_error
+
     async def cleanup_release(self) -> bool:
         async with self._release_lock:
             if self._released:
@@ -1093,8 +2089,11 @@ class RedisBackend:
         self._job_prefix = f"{self.settings.namespace}:job:"
         self._acquire_script = self._client.register_script(ACQUIRE_LUA)
         self._estimate_script = self._client.register_script(ESTIMATE_LUA)
+        self._adaptive_acquire_script = self._client.register_script(ADAPTIVE_ACQUIRE_LUA)
+        self._adaptive_estimate_script = self._client.register_script(ADAPTIVE_ESTIMATE_LUA)
         self._cancel_script = self._client.register_script(CANCEL_LUA)
         self._release_script = self._client.register_script(RELEASE_LUA)
+        self._complete_script = self._client.register_script(COMPLETE_LUA)
         self._heartbeat_script = self._client.register_script(HEARTBEAT_LUA)
         self._cleanup_script = self._client.register_script(CLEANUP_LUA)
 
@@ -1158,6 +2157,41 @@ class RedisBackend:
             ],
         )
 
+    def _adaptive_acquire_args(
+        self,
+        *,
+        model: str,
+        limits: ModelLimits,
+        estimated_tokens: int,
+        priority: bool,
+        busy_threshold_seconds: float,
+        job_id: str,
+    ) -> tuple[list[str], list[str]]:
+        return (
+            list(self._keys(model)),
+            [
+                self._job_prefix,
+                model,
+                job_id,
+                str(estimated_tokens),
+                "1" if priority else "0",
+                limits.config_signature,
+                str(_milliseconds(limits.idle_ttl_seconds)),
+                str(_milliseconds(self.settings.queued_lease_seconds)),
+                str(_milliseconds(self.settings.running_lease_seconds)),
+                str(_milliseconds(busy_threshold_seconds)),
+                str(_milliseconds(self.settings.min_poll_seconds)),
+                str(_milliseconds(self.settings.max_poll_seconds)),
+                str(self.settings.reaper_batch_size),
+                format(ADAPTIVE_INITIAL_RPM, ".17g"),
+                format(ADAPTIVE_MIN_RPM, ".17g"),
+                format(ADAPTIVE_MAX_RPM, ".17g"),
+                format(ADAPTIVE_DEFAULT_MS_PER_TOKEN, ".17g"),
+                format(ADAPTIVE_DEFAULT_OUTPUT_TOKENS, ".17g"),
+                str(_milliseconds(ADAPTIVE_MIN_SERVICE_SECONDS)),
+            ],
+        )
+
     def _estimate_args(
         self,
         *,
@@ -1182,6 +2216,61 @@ class RedisBackend:
             ],
         )
 
+    def _adaptive_estimate_args(
+        self,
+        *,
+        model: str,
+        limits: ModelLimits,
+        estimated_tokens: int,
+        priority: bool,
+        busy_threshold_seconds: float,
+    ) -> tuple[list[str], list[str]]:
+        return (
+            list(self._keys(model)),
+            [
+                self._job_prefix,
+                model,
+                str(estimated_tokens),
+                "1" if priority else "0",
+                limits.config_signature,
+                str(_milliseconds(busy_threshold_seconds)),
+                format(ADAPTIVE_INITIAL_RPM, ".17g"),
+                format(ADAPTIVE_MIN_RPM, ".17g"),
+                format(ADAPTIVE_MAX_RPM, ".17g"),
+                format(ADAPTIVE_DEFAULT_MS_PER_TOKEN, ".17g"),
+                format(ADAPTIVE_DEFAULT_OUTPUT_TOKENS, ".17g"),
+                str(_milliseconds(ADAPTIVE_MIN_SERVICE_SECONDS)),
+            ],
+        )
+
+    def _complete_args(
+        self,
+        *,
+        job_id: str,
+        feedback: CompletionFeedback | None,
+    ) -> list[str]:
+        effective_feedback = feedback or CompletionFeedback()
+        elapsed_seconds = 0.0 if effective_feedback.elapsed_seconds is None else effective_feedback.elapsed_seconds
+        output_tokens = (
+            ""
+            if effective_feedback.output_tokens is None
+            else str(effective_feedback.output_tokens)
+        )
+        return [
+            self._job_prefix,
+            job_id,
+            effective_feedback.status.value,
+            output_tokens,
+            str(_milliseconds(max(0.0, elapsed_seconds))),
+            format(ADAPTIVE_EWMA_WEIGHT, ".17g"),
+            format(ADAPTIVE_MIN_RPM, ".17g"),
+            format(ADAPTIVE_MAX_RPM, ".17g"),
+            format(ADAPTIVE_SUCCESS_GAIN, ".17g"),
+            format(ADAPTIVE_RATE_LIMIT_FACTOR, ".17g"),
+            format(ADAPTIVE_SLOWDOWN_TOLERANCE, ".17g"),
+            format(ADAPTIVE_SLOWDOWN_FLOOR, ".17g"),
+        ]
+
     async def _acquire_once(
         self,
         *,
@@ -1192,17 +2281,27 @@ class RedisBackend:
         busy_threshold_seconds: float,
         job_id: str,
     ) -> list[Any]:
-        keys, args = self._acquire_args(
-            model=model,
-            limits=limits,
-            estimated_tokens=estimated_tokens,
-            priority=priority,
-            busy_threshold_seconds=busy_threshold_seconds,
-            job_id=job_id,
-        )
-        return self._require_list(
-            await self._acquire_script(keys=keys, args=args, client=self._client)
-        )
+        if limits.is_adaptive:
+            keys, args = self._adaptive_acquire_args(
+                model=model,
+                limits=limits,
+                estimated_tokens=estimated_tokens,
+                priority=priority,
+                busy_threshold_seconds=busy_threshold_seconds,
+                job_id=job_id,
+            )
+            script = self._adaptive_acquire_script
+        else:
+            keys, args = self._acquire_args(
+                model=model,
+                limits=limits,
+                estimated_tokens=estimated_tokens,
+                priority=priority,
+                busy_threshold_seconds=busy_threshold_seconds,
+                job_id=job_id,
+            )
+            script = self._acquire_script
+        return self._require_list(await script(keys=keys, args=args, client=self._client))
 
     async def _estimate_once(
         self,
@@ -1213,15 +2312,39 @@ class RedisBackend:
         priority: bool,
         busy_threshold_seconds: float,
     ) -> list[Any]:
-        keys, args = self._estimate_args(
-            model=model,
-            limits=limits,
-            estimated_tokens=estimated_tokens,
-            priority=priority,
-            busy_threshold_seconds=busy_threshold_seconds,
-        )
+        if limits.is_adaptive:
+            keys, args = self._adaptive_estimate_args(
+                model=model,
+                limits=limits,
+                estimated_tokens=estimated_tokens,
+                priority=priority,
+                busy_threshold_seconds=busy_threshold_seconds,
+            )
+            script = self._adaptive_estimate_script
+        else:
+            keys, args = self._estimate_args(
+                model=model,
+                limits=limits,
+                estimated_tokens=estimated_tokens,
+                priority=priority,
+                busy_threshold_seconds=busy_threshold_seconds,
+            )
+            script = self._estimate_script
+        return self._require_list(await script(keys=keys, args=args, client=self._client))
+
+    async def _complete_once(
+        self,
+        *,
+        job_id: str,
+        model: str,
+        feedback: CompletionFeedback | None,
+    ) -> list[Any]:
         return self._require_list(
-            await self._estimate_script(keys=keys, args=args, client=self._client)
+            await self._complete_script(
+                keys=list(self._keys(model)),
+                args=self._complete_args(job_id=job_id, feedback=feedback),
+                client=self._client,
+            )
         )
 
     def _validate_limits(self, *, limits: ModelLimits) -> None:
@@ -1363,6 +2486,25 @@ class RedisBackend:
         if action == "missing":
             return False
         raise RateLimiterError(f"unexpected release response: {payload!r}")
+
+    async def complete(
+        self,
+        job_id: str,
+        *,
+        model: str | None = None,
+        feedback: CompletionFeedback | None = None,
+    ) -> bool:
+        del model
+        model_name = await self._find_model_for_job(job_id)
+        if model_name is None:
+            return False
+        payload = await self._complete_once(job_id=job_id, model=model_name, feedback=feedback)
+        action = _decode_text(payload[0])
+        if action == "completed":
+            return True
+        if action == "missing":
+            return False
+        raise RateLimiterError(f"unexpected complete response: {payload!r}")
 
     async def heartbeat(self, job_id: str, *, model: str | None = None) -> bool:
         del model

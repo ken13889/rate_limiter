@@ -8,6 +8,8 @@ import pytest
 
 import essential_rate_limiter.redis_backend as redis_backend_module
 from essential_rate_limiter import (
+    CompletionFeedback,
+    CompletionStatus,
     ConfigurationMismatchError,
     CoordinationStateLostError,
     DistributedRateLimiter,
@@ -1006,3 +1008,96 @@ async def test_idle_ttl_must_exceed_active_lease_and_poll_intervals() -> None:
             )
     finally:
         await limiter.aclose()
+
+
+@pytest.mark.asyncio
+async def test_adaptive_mode_estimates_queue_time_without_explicit_vendor_limits(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+) -> None:
+    limiter_one, limiter_two, _, _ = redis_limiters
+    limits = ModelLimits()
+
+    first = await limiter_one.acquire(
+        model="gpt-5-adaptive-estimate",
+        limits=limits,
+        estimated_tokens=600,
+        job_id="adaptive-estimate-1",
+    )
+    try:
+        estimate = await limiter_two.estimate(
+            model="gpt-5-adaptive-estimate",
+            limits=limits,
+            estimated_tokens=600,
+        )
+
+        assert estimate.queue_position == 1
+        assert estimate.eta_seconds > 0.0
+
+        snapshot = await limiter_one.snapshot(model="gpt-5-adaptive-estimate")
+        assert snapshot.next_request_free_in_seconds > 0.0
+    finally:
+        await first.complete(CompletionFeedback(output_tokens=600, elapsed_seconds=12.0))
+
+
+@pytest.mark.asyncio
+async def test_adaptive_success_feedback_updates_service_profile_and_reduces_rpm_after_slowdown(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+) -> None:
+    limiter_one, _, _, redis_client = redis_limiters
+    limits = ModelLimits()
+    model = "gpt-5-adaptive-slow"
+    state_key = limiter_one._backend._keys(model)[0]
+
+    lease = await limiter_one.acquire(
+        model=model,
+        limits=limits,
+        estimated_tokens=10,
+        job_id="adaptive-slow-1",
+    )
+    initial_rpm = float(await redis_client.hget(state_key, "adaptive_rpm"))
+
+    await lease.complete(CompletionFeedback(output_tokens=10, elapsed_seconds=12.0))
+
+    slowed_rpm = float(await redis_client.hget(state_key, "adaptive_rpm"))
+    learned_ms_per_token = float(
+        await redis_client.hget(state_key, "adaptive_avg_ms_per_token")
+    )
+    learned_output_tokens = float(
+        await redis_client.hget(state_key, "adaptive_avg_output_tokens")
+    )
+
+    assert slowed_rpm < initial_rpm
+    assert learned_ms_per_token > 25.0
+    assert 10.0 < learned_output_tokens < 256.0
+
+
+@pytest.mark.asyncio
+async def test_adaptive_rate_limit_feedback_reduces_rpm_and_extends_request_clock(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+) -> None:
+    limiter_one, _, _, redis_client = redis_limiters
+    limits = ModelLimits()
+    model = "gpt-5-adaptive-rate-limit"
+    state_key = limiter_one._backend._keys(model)[0]
+
+    lease = await limiter_one.acquire(
+        model=model,
+        limits=limits,
+        estimated_tokens=10,
+        job_id="adaptive-rate-limit-1",
+    )
+    before_rpm = float(await redis_client.hget(state_key, "adaptive_rpm"))
+    before_next_free_ms = float(await redis_client.hget(state_key, "request_next_free_ms"))
+
+    await lease.complete(
+        CompletionFeedback(
+            status=CompletionStatus.RATE_LIMITED,
+            elapsed_seconds=0.5,
+        )
+    )
+
+    after_rpm = float(await redis_client.hget(state_key, "adaptive_rpm"))
+    after_next_free_ms = float(await redis_client.hget(state_key, "request_next_free_ms"))
+
+    assert after_rpm < before_rpm
+    assert after_next_free_ms >= before_next_free_ms

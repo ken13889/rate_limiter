@@ -25,17 +25,22 @@ class ModelLimits:
         _validate_optional_rate("tpm", self.tpm)
         if self.rpd is not None and self.rpd <= 0:
             raise ValueError("rpd must be > 0")
-        if self.rpm is None and self.tpm is None and self.rpd is None:
-            raise ValueError("at least one of rpm, tpm, or rpd must be configured")
         if not math.isfinite(self.idle_ttl_seconds):
             raise ValueError("idle_ttl_seconds must be finite")
         if self.idle_ttl_seconds <= 0:
             raise ValueError("idle_ttl_seconds must be > 0")
 
     @property
+    def is_adaptive(self) -> bool:
+        return self.rpm is None and self.tpm is None and self.rpd is None
+
+    @property
     def config_signature(self) -> str:
+        if self.is_adaptive:
+            return "adaptive:v1"
         return "|".join(
             [
+                "fixed",
                 "" if self.rpm is None else format(self.rpm, ".17g"),
                 "" if self.tpm is None else format(self.tpm, ".17g"),
                 "" if self.rpd is None else str(self.rpd),

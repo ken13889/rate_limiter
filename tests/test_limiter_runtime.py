@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 import pytest
 
 from essential_rate_limiter import (
+    CompletionFeedback,
     DistributedRateLimiter,
     LeaseInfo,
     LeaseLostError,
@@ -40,6 +41,16 @@ class _LeaseStub:
             return True
         finally:
             self.release_finished.set()
+
+
+@dataclass(slots=True)
+class _CompletionLeaseStub(_LeaseStub):
+    complete_calls: list[CompletionFeedback | None] = field(default_factory=list)
+
+    async def complete(self, feedback: CompletionFeedback | None = None) -> bool:
+        self.complete_calls.append(feedback)
+        self.release_finished.set()
+        return True
 
 
 @dataclass(slots=True)
@@ -418,6 +429,24 @@ async def test_run_success_propagates_release_failure() -> None:
             estimated_tokens=1,
             operation=operation,
         )
+
+
+@pytest.mark.asyncio
+async def test_run_success_prefers_completion_feedback_when_available() -> None:
+    lease = _CompletionLeaseStub()
+    limiter = DistributedRateLimiter(_BackendStub(lease))
+
+    async def operation() -> str:
+        return "ok"
+
+    assert await limiter.run(
+        model="gpt-5-mini",
+        limits=ModelLimits(rpm=60),
+        estimated_tokens=1,
+        operation=operation,
+    ) == "ok"
+    assert lease.complete_calls == [None]
+    assert lease.release_started.is_set() is False
 
 
 @pytest.mark.asyncio

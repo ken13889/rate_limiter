@@ -10,6 +10,8 @@ from typing import Any, TypeVar
 from .config import ModelLimits, RedisLimiterSettings
 from .redis_backend import RedisBackend, RedisLease
 from .types import (
+    CompletionFeedback,
+    CompletionStatus,
     ModelQueueEstimate,
     ModelQueueEstimateRequest,
     ModelSnapshot,
@@ -21,11 +23,23 @@ T = TypeVar("T")
 LOGGER = logging.getLogger("essential_rate_limiter")
 
 
-def _release_in_background(lease: RedisLease, *, context: str) -> None:
-    release_method = getattr(lease, "cleanup_release", lease.release)
+def _finalize_in_background(
+    lease: RedisLease,
+    *,
+    context: str,
+    feedback: CompletionFeedback | None = None,
+) -> None:
+    finalize_method = getattr(lease, "cleanup_complete", None)
+    if finalize_method is None or feedback is None:
+        finalize_method = getattr(lease, "cleanup_release", lease.release)
+        coroutine = finalize_method()
+        task_name = f"essential-rate-limiter-release-{lease.job_id}"
+    else:
+        coroutine = finalize_method(feedback)
+        task_name = f"essential-rate-limiter-complete-{lease.job_id}"
     task = asyncio.create_task(
-        release_method(),
-        name=f"essential-rate-limiter-release-{lease.job_id}",
+        coroutine,
+        name=task_name,
     )
 
     def _done_callback(completed_task: asyncio.Task[bool]) -> None:
@@ -45,6 +59,16 @@ def _release_in_background(lease: RedisLease, *, context: str) -> None:
             )
 
     task.add_done_callback(_done_callback)
+
+
+async def _complete_or_release(
+    lease: RedisLease,
+    feedback: CompletionFeedback | None = None,
+) -> bool:
+    complete_method = getattr(lease, "complete", None)
+    if complete_method is not None:
+        return await complete_method(feedback)
+    return await lease.release()
 
 
 @dataclass(slots=True)
@@ -76,9 +100,13 @@ class _Slot:
         if self.lease is None:
             return None
         if exc_type is None:
-            await self.lease.release()
+            await _complete_or_release(self.lease)
             return None
-        _release_in_background(self.lease, context="slot")
+        _finalize_in_background(
+            self.lease,
+            context="slot",
+            feedback=CompletionFeedback(status=CompletionStatus.ERROR),
+        )
         return None
 
 
@@ -165,13 +193,26 @@ class DistributedRateLimiter:
         try:
             result = await operation()
         except BaseException:
-            _release_in_background(lease, context="run")
+            _finalize_in_background(
+                lease,
+                context="run",
+                feedback=CompletionFeedback(status=CompletionStatus.ERROR),
+            )
             raise
-        await lease.release()
+        await _complete_or_release(lease)
         return result
 
     async def release(self, job_id: str, *, model: str | None = None) -> bool:
         return await self._backend.release(job_id, model=model)
+
+    async def complete(
+        self,
+        job_id: str,
+        *,
+        model: str | None = None,
+        feedback: CompletionFeedback | None = None,
+    ) -> bool:
+        return await self._backend.complete(job_id, model=model, feedback=feedback)
 
     async def cleanup_model(self, *, model: str, limits: ModelLimits) -> ModelSnapshot:
         return await self._backend.cleanup_model(model=model, limits=limits)

@@ -14,6 +14,8 @@ from .errors import (
 from .limiter import DistributedRateLimiter
 from .monitoring import collect_model_queue_stats, poll_model_queue_stats
 from .types import (
+    CompletionFeedback,
+    CompletionStatus,
     LeaseInfo,
     ModelQueueEstimate,
     ModelQueueEstimateRequest,
@@ -33,6 +35,8 @@ except PackageNotFoundError:
 
 __all__ = [
     "AcquireTimeoutError",
+    "CompletionFeedback",
+    "CompletionStatus",
     "ConfigurationMismatchError",
     "CoordinationStateLostError",
     "DistributedRateLimiter",

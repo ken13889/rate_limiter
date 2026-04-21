@@ -4,6 +4,7 @@
 
 - Redis is the only distributed coordination layer.
 - Each model has one shared rate bucket.
+- If you do not know `RPM` / `TPM` / `RPD`, the limiter can switch to an adaptive model-local controller instead of disabling protection entirely.
 - There are only two queue lanes per model: `priority` and `standard`.
 - Priority always runs before standard for the same model.
 - Finished jobs are deleted immediately from Redis.
@@ -14,7 +15,6 @@
 
 - No retry engine.
 - No observability stack.
-- No adaptive throttling.
 - No finished-job history in Redis.
 - No cross-model family abstraction. The caller chooses the shared `model` key directly.
 - No in-memory backend yet. A TODO stub is included so the backend boundary stays clean.
@@ -48,6 +48,27 @@ This means the Redis footprint stays small and self-healing:
 - running jobs are ephemeral
 - finished jobs do not exist
 - idle model keys expire by TTL
+
+## Adaptive Mode Without Vendor Quotas
+
+If you construct `ModelLimits()` without `rpm`, `tpm`, or `rpd`, the limiter enters an adaptive mode for that model key.
+
+That controller is intentionally conservative and model-local:
+
+- it starts from a safe default request pace
+- it learns average output-token service time from completed jobs
+- it turns that learned request pace plus learned service time into a virtual concurrency cap
+- it estimates queue ETA before admission just like the explicit-quota mode
+- it reduces effective pace when jobs complete much slower than expected
+- it reduces effective pace again when callers report an explicit rate-limit outcome
+
+This is meant for providers such as OpenAI or OpenRouter when the real envelope is partly implicit, partly bursty, or expressed through slowdowns instead of consistent `429`s.
+
+Important tradeoff:
+
+- adaptive mode is best-effort protection, not a mathematically hard vendor limit
+- if you know the real `RPM`, `TPM`, or `RPD`, configure them explicitly
+- adaptive mode becomes materially better when you report actual output tokens on success and explicit rate-limit outcomes on failure
 
 ## Important Tradeoff
 
@@ -108,6 +129,52 @@ async with limiter.slot(
     await call_vendor()
 ```
 
+If you do not know the vendor quotas up front, use adaptive mode:
+
+```python
+from essential_rate_limiter import CompletionFeedback, DistributedRateLimiter, ModelLimits
+
+adaptive_limits = ModelLimits()
+
+async with limiter.slot(
+    model="gpt-5-mini",
+    limits=adaptive_limits,
+    estimated_tokens=900,
+) as lease:
+    response = await call_vendor()
+    await lease.complete(
+        CompletionFeedback(
+            output_tokens=response.output_tokens,
+        )
+    )
+```
+
+`run()` and the `slot()` context manager automatically record elapsed time even if you do not call `complete()` yourself. If you do have the exact output token count, call `complete()` explicitly before exit so the adaptive controller learns from the real value instead of the estimate.
+
+If your provider exposes an explicit rate-limit failure, report that too:
+
+```python
+from essential_rate_limiter import CompletionFeedback, CompletionStatus
+
+lease = await limiter.acquire(
+    model="gpt-5-mini",
+    limits=ModelLimits(),
+    estimated_tokens=900,
+)
+
+try:
+    await call_vendor()
+except ProviderRateLimitError:
+    await lease.complete(
+        CompletionFeedback(
+            status=CompletionStatus.RATE_LIMITED,
+        )
+    )
+    raise
+else:
+    await lease.complete()
+```
+
 ## Busy Rejection
 
 The default busy threshold is 30 minutes. If the computed ETA is longer than that, `acquire()` raises `ModelBusyError` immediately.
@@ -123,7 +190,7 @@ except ModelBusyError as exc:
     print(exc.eta_seconds)
 ```
 
-`estimate()` is a dry run. It computes queue position and ETA without consuming request, token, or day budget.
+`estimate()` is a dry run. It computes queue position and ETA without consuming request, token, or day budget. In adaptive mode it uses the learned request pace plus the learned virtual concurrency gate.
 
 If you want a reusable monitoring tool for a Celery worker or async periodic task, import `poll_model_queue_stats()` from the library. It polls queue depth, running count, ETA, next-free clocks, and optional warning thresholds per model.
 

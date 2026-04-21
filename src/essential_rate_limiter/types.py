@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import Enum
 
@@ -11,6 +12,12 @@ class QueuePriority(str, Enum):
     STANDARD = "standard"
 
 
+class CompletionStatus(str, Enum):
+    SUCCESS = "success"
+    ERROR = "error"
+    RATE_LIMITED = "rate_limited"
+
+
 @dataclass(frozen=True, slots=True)
 class LeaseInfo:
     job_id: str
@@ -18,6 +25,22 @@ class LeaseInfo:
     estimated_tokens: int
     priority: QueuePriority
     waited_seconds: float
+
+
+@dataclass(frozen=True, slots=True)
+class CompletionFeedback:
+    status: CompletionStatus = CompletionStatus.SUCCESS
+    output_tokens: int | None = None
+    elapsed_seconds: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.output_tokens is not None and self.output_tokens < 0:
+            raise ValueError("output_tokens must be >= 0")
+        if self.elapsed_seconds is not None:
+            if not math.isfinite(self.elapsed_seconds):
+                raise ValueError("elapsed_seconds must be finite")
+            if self.elapsed_seconds < 0:
+                raise ValueError("elapsed_seconds must be >= 0")
 
 
 @dataclass(frozen=True, slots=True)
