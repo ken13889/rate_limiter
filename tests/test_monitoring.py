@@ -49,6 +49,44 @@ class _MonitoringBackendStub:
         return None
 
 
+@dataclass(slots=True)
+class _CombinedStatsBackendStub:
+    stats_by_model: dict[str, tuple[QueueEstimate, ModelSnapshot]]
+    stats_calls: list[str] = field(default_factory=list)
+
+    async def stats(
+        self,
+        *,
+        model: str,
+        limits: ModelLimits,
+        estimated_tokens: int,
+        priority: bool,
+        busy_threshold_seconds: float | None = None,
+    ) -> tuple[QueueEstimate, ModelSnapshot]:
+        del limits, estimated_tokens, priority, busy_threshold_seconds
+        self.stats_calls.append(model)
+        return self.stats_by_model[model]
+
+    async def estimate(
+        self,
+        *,
+        model: str,
+        limits: ModelLimits,
+        estimated_tokens: int,
+        priority: bool,
+        busy_threshold_seconds: float | None = None,
+    ) -> QueueEstimate:
+        del model, limits, estimated_tokens, priority, busy_threshold_seconds
+        raise AssertionError("collect_model_queue_stats should use stats() when available")
+
+    async def snapshot(self, *, model: str) -> ModelSnapshot:
+        del model
+        raise AssertionError("collect_model_queue_stats should use stats() when available")
+
+    async def aclose(self) -> None:
+        return None
+
+
 @pytest.mark.asyncio
 async def test_collect_model_queue_stats_returns_usage_stats_and_warnings() -> None:
     backend = _MonitoringBackendStub(
@@ -130,6 +168,50 @@ async def test_collect_model_queue_stats_returns_usage_stats_and_warnings() -> N
     assert nano.warnings == ()
     assert backend.estimate_calls == ["gpt-5-mini", "gpt-5-nano"]
     assert backend.snapshot_calls == ["gpt-5-mini", "gpt-5-nano"]
+
+
+@pytest.mark.asyncio
+async def test_collect_model_queue_stats_prefers_combined_stats_backend() -> None:
+    backend = _CombinedStatsBackendStub(
+        stats_by_model={
+            "gpt-5-mini": (
+                QueueEstimate(
+                    eta_seconds=30.0,
+                    queue_position=4,
+                    priority_depth=1,
+                    standard_depth=2,
+                ),
+                ModelSnapshot(
+                    model="gpt-5-mini",
+                    priority_depth=1,
+                    standard_depth=2,
+                    running_count=2,
+                    next_request_free_in_seconds=4.0,
+                    next_token_free_in_seconds=9.0,
+                    next_day_free_in_seconds=0.0,
+                ),
+            )
+        }
+    )
+    limiter = DistributedRateLimiter(backend)
+
+    stats_by_model = await collect_model_queue_stats(
+        limiter,
+        [
+            ModelQueueMonitorRequest(
+                model="gpt-5-mini",
+                limits=ModelLimits(rpm=600),
+                estimated_tokens=900,
+            )
+        ],
+    )
+
+    mini = stats_by_model["gpt-5-mini"]
+    assert mini.queue_length == 3
+    assert mini.running_count == 2
+    assert mini.eta_seconds == pytest.approx(30.0)
+    assert mini.next_token_free_in_seconds == pytest.approx(9.0)
+    assert backend.stats_calls == ["gpt-5-mini"]
 
 
 @pytest.mark.asyncio

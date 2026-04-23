@@ -64,11 +64,12 @@ class _BackendStub:
         limits: ModelLimits,
         estimated_tokens: int,
         priority: bool = False,
+        retry_to_front: bool = False,
         busy_threshold_seconds: float | None = None,
         timeout: float | None = None,
         job_id: str | None = None,
     ) -> _LeaseStub:
-        del model, limits, estimated_tokens, priority, busy_threshold_seconds, timeout, job_id
+        del model, limits, estimated_tokens, priority, retry_to_front, busy_threshold_seconds, timeout, job_id
         return self.lease
 
     async def aclose(self) -> None:
@@ -191,11 +192,12 @@ class _CleanupReleaseFailureBackendStub:
         limits: ModelLimits,
         estimated_tokens: int,
         priority: bool = False,
+        retry_to_front: bool = False,
         busy_threshold_seconds: float | None = None,
         timeout: float | None = None,
         job_id: str | None = None,
     ) -> RedisLease:
-        del model, limits, estimated_tokens, priority, busy_threshold_seconds, timeout
+        del model, limits, estimated_tokens, priority, retry_to_front, busy_threshold_seconds, timeout
         if self.lease is None:
             self.lease = _lease_for_backend(self, job_id=job_id or "job-1")
         self.lease.start_heartbeat()
@@ -236,11 +238,12 @@ class _CleanupRetryBackendStub:
         limits: ModelLimits,
         estimated_tokens: int,
         priority: bool = False,
+        retry_to_front: bool = False,
         busy_threshold_seconds: float | None = None,
         timeout: float | None = None,
         job_id: str | None = None,
     ) -> RedisLease:
-        del model, limits, estimated_tokens, priority, busy_threshold_seconds, timeout
+        del model, limits, estimated_tokens, priority, retry_to_front, busy_threshold_seconds, timeout
         if self.lease is None:
             self.lease = _lease_for_backend(self, job_id=job_id or "job-1")
         self.lease.start_heartbeat()
@@ -317,6 +320,46 @@ class _CancellationSafeReleaseBackendStub:
         self.release_calls += 1
         self.release_started.set()
         await self.allow_release_finish.wait()
+        return True
+
+
+@dataclass(slots=True)
+class _CancellationSafeCompleteBackendStub:
+    heartbeat_calls: int = 0
+    complete_calls: int = 0
+    release_calls: int = 0
+    complete_started: asyncio.Event = field(default_factory=asyncio.Event)
+    allow_complete_finish: asyncio.Event = field(default_factory=asyncio.Event)
+    settings: RedisLimiterSettings = field(
+        default_factory=lambda: RedisLimiterSettings(
+            queued_lease_seconds=0.2,
+            running_lease_seconds=1.0,
+            heartbeat_interval_seconds=0.05,
+            max_poll_seconds=0.05,
+        )
+    )
+
+    async def heartbeat(self, job_id: str, *, model: str | None = None) -> bool:
+        del job_id, model
+        self.heartbeat_calls += 1
+        return True
+
+    async def complete(
+        self,
+        job_id: str,
+        *,
+        model: str | None = None,
+        feedback: CompletionFeedback | None = None,
+    ) -> bool:
+        del job_id, model, feedback
+        self.complete_calls += 1
+        self.complete_started.set()
+        await self.allow_complete_finish.wait()
+        return True
+
+    async def release(self, job_id: str, *, model: str | None = None) -> bool:
+        del job_id, model
+        self.release_calls += 1
         return True
 
 
@@ -536,6 +579,65 @@ async def test_release_continues_in_background_after_caller_cancellation() -> No
 
 
 @pytest.mark.asyncio
+async def test_cleanup_release_continues_in_background_after_caller_cancellation() -> None:
+    backend = _CancellationSafeReleaseBackendStub()
+    lease = _lease_for_backend(backend)
+
+    lease.start_heartbeat()
+    cleanup_task = asyncio.create_task(lease.cleanup_release())
+    await asyncio.wait_for(backend.release_started.wait(), timeout=1.0)
+    cleanup_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await cleanup_task
+
+    heartbeat_calls_after_cancel = backend.heartbeat_calls
+    await asyncio.sleep(0.12)
+    assert backend.heartbeat_calls == heartbeat_calls_after_cancel
+
+    backend.allow_release_finish.set()
+    for _ in range(20):
+        if lease._released:
+            break
+        await asyncio.sleep(0.02)
+
+    assert lease._released is True
+    assert lease.lost is False
+    assert lease._heartbeat_task is None
+    assert backend.release_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_cleanup_complete_continues_in_background_after_caller_cancellation() -> None:
+    backend = _CancellationSafeCompleteBackendStub()
+    lease = _lease_for_backend(backend)
+
+    lease.start_heartbeat()
+    cleanup_task = asyncio.create_task(lease.cleanup_complete())
+    await asyncio.wait_for(backend.complete_started.wait(), timeout=1.0)
+    cleanup_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await cleanup_task
+
+    heartbeat_calls_after_cancel = backend.heartbeat_calls
+    await asyncio.sleep(0.12)
+    assert backend.heartbeat_calls == heartbeat_calls_after_cancel
+
+    backend.allow_complete_finish.set()
+    for _ in range(20):
+        if lease._released:
+            break
+        await asyncio.sleep(0.02)
+
+    assert lease._released is True
+    assert lease.lost is False
+    assert lease._heartbeat_task is None
+    assert backend.complete_calls == 1
+    assert backend.release_calls == 0
+
+
+@pytest.mark.asyncio
 async def test_run_cleanup_release_retries_transient_release_failure() -> None:
     backend = _CleanupRetryBackendStub()
     limiter = DistributedRateLimiter(backend)
@@ -557,6 +659,31 @@ async def test_run_cleanup_release_retries_transient_release_failure() -> None:
             break
         await asyncio.sleep(0.02)
 
+    assert backend.release_calls >= 2
+    assert backend.lease._released is True
+    assert backend.lease.lost is False
+    assert backend.lease._heartbeat_task is None
+
+
+@pytest.mark.asyncio
+async def test_run_success_cleanup_release_retries_transient_failure() -> None:
+    backend = _CleanupRetryBackendStub()
+    limiter = DistributedRateLimiter(backend)
+
+    async def operation() -> str:
+        return "ok"
+
+    assert (
+        await limiter.run(
+            model="gpt-5-mini",
+            limits=ModelLimits(rpm=60),
+            estimated_tokens=1,
+            operation=operation,
+        )
+        == "ok"
+    )
+
+    assert backend.lease is not None
     assert backend.release_calls >= 2
     assert backend.lease._released is True
     assert backend.lease.lost is False
@@ -591,6 +718,28 @@ async def test_run_cleanup_release_failure_stops_heartbeat() -> None:
             break
         await asyncio.sleep(0.02)
 
+    assert backend.release_calls >= 1
+    assert backend.lease._heartbeat_task is None
+
+    heartbeat_calls = backend.heartbeat_calls
+    await asyncio.sleep(0.12)
+    assert backend.heartbeat_calls == heartbeat_calls
+
+
+@pytest.mark.asyncio
+async def test_slot_success_cleanup_release_failure_stops_heartbeat() -> None:
+    backend = _CleanupReleaseFailureBackendStub()
+    limiter = DistributedRateLimiter(backend)
+
+    with pytest.raises(RuntimeError, match="transient release failure"):
+        async with limiter.slot(
+            model="gpt-5-mini",
+            limits=ModelLimits(rpm=60),
+            estimated_tokens=1,
+        ):
+            pass
+
+    assert backend.lease is not None
     assert backend.release_calls >= 1
     assert backend.lease._heartbeat_task is None
 

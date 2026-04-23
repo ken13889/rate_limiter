@@ -1,0 +1,923 @@
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+import math
+import random
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from typing import Any, Generic, Protocol, TypeVar, cast
+
+from essential_rate_limiter import CompletionFeedback, CompletionStatus, ModelLimits
+from essential_rate_limiter.errors import (
+    AcquireTimeoutError,
+    ConfigurationMismatchError,
+    CoordinationStateLostError,
+    ModelBusyError,
+    RateLimiterError,
+)
+
+from .errors import RetryExhaustedError, StreamInterruptedError, UserVisibleError
+from .observability import NoOpRetryMetrics, NoOpSpanRecorder, RetryMetrics, SpanRecorder
+
+ResultT = TypeVar("ResultT")
+ChunkT = TypeVar("ChunkT")
+ClientT = TypeVar("ClientT")
+
+
+class LeaseLike(Protocol):
+    waited_seconds: float
+
+    async def complete(self, feedback: CompletionFeedback | None = None) -> bool: ...
+
+
+class RateLimiterLike(Protocol):
+    async def acquire(
+        self,
+        *,
+        model: str,
+        limits: ModelLimits,
+        estimated_tokens: int,
+        priority: bool = False,
+        retry_to_front: bool = False,
+        busy_threshold_seconds: float | None = None,
+        timeout: float | None = None,
+        job_id: str | None = None,
+    ) -> LeaseLike: ...
+
+
+@dataclass(slots=True)
+class RetryPolicy:
+    max_attempts: int = 3
+    max_elapsed_seconds: float | None = None
+    initial_backoff_seconds: float = 1.0
+    max_backoff_seconds: float = 20.0
+    backoff_multiplier: float = 2.0
+    jitter_ratio: float = 0.1
+
+    def __post_init__(self) -> None:
+        if self.max_attempts <= 0:
+            raise ValueError("max_attempts must be > 0")
+        for name, value in (
+            ("max_elapsed_seconds", self.max_elapsed_seconds),
+            ("initial_backoff_seconds", self.initial_backoff_seconds),
+            ("max_backoff_seconds", self.max_backoff_seconds),
+            ("backoff_multiplier", self.backoff_multiplier),
+            ("jitter_ratio", self.jitter_ratio),
+        ):
+            if value is None:
+                continue
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be finite")
+            if value < 0:
+                raise ValueError(f"{name} must be >= 0")
+        if self.backoff_multiplier < 1.0:
+            raise ValueError("backoff_multiplier must be >= 1")
+
+    def delay_seconds(self, *, attempt_number: int, rng: random.Random) -> float:
+        if attempt_number <= 1:
+            return 0.0
+        base_delay = self.initial_backoff_seconds * (self.backoff_multiplier ** (attempt_number - 2))
+        capped_delay = min(self.max_backoff_seconds, base_delay)
+        if capped_delay == 0 or self.jitter_ratio == 0:
+            return capped_delay
+        jitter = capped_delay * self.jitter_ratio
+        lower_bound = max(0.0, capped_delay - jitter)
+        upper_bound = capped_delay + jitter
+        return rng.uniform(lower_bound, upper_bound)
+
+
+@dataclass(slots=True)
+class RateLimitedRequest:
+    model: str
+    limits: ModelLimits
+    estimated_tokens: int
+    provider_name: str
+    operation_name: str = "request"
+    priority: bool = False
+    busy_threshold_seconds: float | None = None
+    acquire_timeout_seconds: float | None = None
+    job_id: str | None = None
+    metadata: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.model.strip():
+            raise ValueError("model must be a non-empty string")
+        if not self.provider_name.strip():
+            raise ValueError("provider_name must be a non-empty string")
+        if not self.operation_name.strip():
+            raise ValueError("operation_name must be a non-empty string")
+        if self.estimated_tokens <= 0:
+            raise ValueError("estimated_tokens must be > 0")
+        if self.busy_threshold_seconds is not None:
+            if not math.isfinite(self.busy_threshold_seconds):
+                raise ValueError("busy_threshold_seconds must be finite")
+            if self.busy_threshold_seconds <= 0:
+                raise ValueError("busy_threshold_seconds must be > 0")
+        if self.acquire_timeout_seconds is not None:
+            if not math.isfinite(self.acquire_timeout_seconds):
+                raise ValueError("acquire_timeout_seconds must be finite")
+            if self.acquire_timeout_seconds <= 0:
+                raise ValueError("acquire_timeout_seconds must be > 0")
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptContext:
+    request: RateLimitedRequest
+    base_job_id: str
+    limiter_job_id: str
+    attempt_number: int
+    max_attempts: int
+
+
+@dataclass(frozen=True, slots=True)
+class RetryDecision:
+    retryable: bool
+    user_code: str
+    user_message: str
+    completion_status: CompletionStatus = CompletionStatus.ERROR
+    retry_to_front: bool = False
+    log_message: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SuccessfulAttempt(Generic[ResultT]):
+    result: ResultT
+    elapsed_seconds: float
+    wait_seconds: float | None
+
+
+ExceptionClassifier = Callable[[BaseException, AttemptContext], RetryDecision]
+ResultFeedbackFactory = Callable[[ResultT, AttemptContext, float], CompletionFeedback | None]
+ExceptionFeedbackFactory = Callable[
+    [BaseException, AttemptContext, float, RetryDecision], CompletionFeedback | None
+]
+AsyncOperation = Callable[[ClientT, AttemptContext], ResultT | Awaitable[ResultT]]
+AsyncStreamOperation = Callable[
+    [ClientT, AttemptContext], AsyncIterator[ChunkT] | Awaitable[AsyncIterator[ChunkT]]
+]
+
+
+def default_exception_feedback(
+    exc: BaseException,
+    context: AttemptContext,
+    elapsed_seconds: float,
+    decision: RetryDecision,
+) -> CompletionFeedback:
+    del exc, context
+    return CompletionFeedback(
+        status=decision.completion_status,
+        elapsed_seconds=max(0.0, elapsed_seconds),
+    )
+
+
+def default_result_feedback(
+    result: ResultT,
+    context: AttemptContext,
+    elapsed_seconds: float,
+) -> CompletionFeedback:
+    del result, context
+    return CompletionFeedback(elapsed_seconds=max(0.0, elapsed_seconds))
+
+
+def default_exception_classifier(exc: BaseException, context: AttemptContext) -> RetryDecision:
+    del context
+    if isinstance(exc, asyncio.CancelledError):
+        raise exc
+    if isinstance(exc, ModelBusyError):
+        return RetryDecision(
+            retryable=True,
+            user_code="model_busy",
+            user_message="The model is busy right now. Please try again shortly.",
+            retry_to_front=True,
+        )
+    if isinstance(exc, AcquireTimeoutError):
+        return RetryDecision(
+            retryable=True,
+            user_code="start_timeout",
+            user_message="The request could not start in time. Please try again.",
+            retry_to_front=True,
+        )
+    if isinstance(exc, (ConfigurationMismatchError, CoordinationStateLostError)):
+        return RetryDecision(
+            retryable=False,
+            user_code="service_unavailable",
+            user_message="The request could not be processed right now. Please try again later.",
+        )
+    if _is_rate_limit_error(exc):
+        return RetryDecision(
+            retryable=True,
+            user_code="rate_limited",
+            user_message="The provider is rate limiting requests right now. Please try again shortly.",
+            completion_status=CompletionStatus.RATE_LIMITED,
+            retry_to_front=True,
+        )
+    if _is_transient_transport_error(exc):
+        return RetryDecision(
+            retryable=True,
+            user_code="temporary_unavailable",
+            user_message="The service is temporarily unavailable. Please try again shortly.",
+        )
+    if _is_transient_server_error(exc):
+        return RetryDecision(
+            retryable=True,
+            user_code="temporary_failure",
+            user_message="The request failed temporarily. Please try again shortly.",
+        )
+    if isinstance(exc, RateLimiterError):
+        return RetryDecision(
+            retryable=False,
+            user_code="request_rejected",
+            user_message="The request could not be scheduled right now.",
+        )
+    return RetryDecision(
+        retryable=False,
+        user_code="request_failed",
+        user_message="The request could not be completed.",
+    )
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    status_code = getattr(exc, "status_code", None)
+    if status_code == 429:
+        return True
+    response = getattr(exc, "response", None)
+    if response is not None and getattr(response, "status_code", None) == 429:
+        return True
+    name = type(exc).__name__.lower()
+    return "ratelimit" in name or "rate_limit" in name
+
+
+def _is_transient_server_error(exc: BaseException) -> bool:
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int) and status_code in {408, 425, 500, 502, 503, 504}:
+        return True
+    response = getattr(exc, "response", None)
+    response_status = getattr(response, "status_code", None)
+    if isinstance(response_status, int) and response_status in {408, 425, 500, 502, 503, 504}:
+        return True
+    return False
+
+
+def _is_transient_transport_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError)):
+        return True
+    name = type(exc).__name__
+    return name in {
+        "APIConnectionError",
+        "APITimeoutError",
+        "RemoteProtocolError",
+        "ReadTimeout",
+        "ConnectTimeout",
+        "PoolTimeout",
+        "NetworkError",
+    }
+
+
+class RateLimitedRetryExecutor:
+    def __init__(
+        self,
+        limiter: RateLimiterLike,
+        *,
+        retry_policy: RetryPolicy | None = None,
+        logger: logging.Logger | None = None,
+        metrics: RetryMetrics | None = None,
+        span_recorder: SpanRecorder | None = None,
+        rng: random.Random | None = None,
+    ) -> None:
+        self._limiter = limiter
+        self._retry_policy = retry_policy or RetryPolicy()
+        self._logger = logger or logging.getLogger("essential_rate_limiter_retry")
+        self._metrics = metrics or NoOpRetryMetrics()
+        self._span_recorder = span_recorder or NoOpSpanRecorder()
+        self._rng = rng or random.Random()
+
+    async def execute(
+        self,
+        client: ClientT,
+        operation: AsyncOperation[ClientT, ResultT],
+        *,
+        request: RateLimitedRequest,
+        classify_exception: ExceptionClassifier | None = None,
+        result_feedback: ResultFeedbackFactory[ResultT] = default_result_feedback,
+        exception_feedback: ExceptionFeedbackFactory = default_exception_feedback,
+    ) -> ResultT:
+        base_job_id = request.job_id or uuid.uuid4().hex
+        provider = request.provider_name
+        model = request.model
+        operation_name = request.operation_name
+        classifier = classify_exception or default_exception_classifier
+        started_at = asyncio.get_running_loop().time()
+        self._metrics.job_started(provider=provider, model=model, operation=operation_name)
+
+        with self._span_recorder.span(
+            "rate_limiter_retry.job",
+            attributes={
+                "provider": provider,
+                "model": model,
+                "operation": operation_name,
+                "job_id": base_job_id,
+            },
+        ):
+            try:
+                retry_to_front = False
+                for attempt_number in range(1, self._retry_policy.max_attempts + 1):
+                    if self._retry_deadline_exceeded(started_at):
+                        self._metrics.job_finished(
+                            provider=provider,
+                            model=model,
+                            operation=operation_name,
+                            outcome="failed",
+                            duration_seconds=asyncio.get_running_loop().time() - started_at,
+                        )
+                        raise RetryExhaustedError(
+                            code="retry_time_budget_exhausted",
+                            message=(
+                                "The request could not be completed within the retry time limit. "
+                                "Please try again later."
+                            ),
+                            retryable=False,
+                        )
+                    try:
+                        attempt = await self._execute_attempt(
+                            client,
+                            operation,
+                            request=request,
+                            base_job_id=base_job_id,
+                            attempt_number=attempt_number,
+                            retry_to_front=retry_to_front,
+                            classifier=classifier,
+                            result_feedback=result_feedback,
+                            exception_feedback=exception_feedback,
+                        )
+                        self._metrics.job_finished(
+                            provider=provider,
+                            model=model,
+                            operation=operation_name,
+                            outcome="success",
+                            duration_seconds=asyncio.get_running_loop().time() - started_at,
+                        )
+                        self._log(
+                            logging.INFO,
+                            "job_succeeded",
+                            provider=provider,
+                            model=model,
+                            operation=operation_name,
+                            base_job_id=base_job_id,
+                            attempt_number=attempt_number,
+                            wait_seconds=attempt.wait_seconds,
+                            execution_seconds=attempt.elapsed_seconds,
+                        )
+                        return attempt.result
+                    except UserVisibleError as exc:
+                        if attempt_number >= self._retry_policy.max_attempts or not exc.retryable:
+                            self._metrics.job_finished(
+                                provider=provider,
+                                model=model,
+                                operation=operation_name,
+                                outcome="failed",
+                                duration_seconds=asyncio.get_running_loop().time() - started_at,
+                            )
+                            self._log(
+                                logging.ERROR,
+                                "job_failed",
+                                provider=provider,
+                                model=model,
+                                operation=operation_name,
+                                base_job_id=base_job_id,
+                                attempt_number=attempt_number,
+                                user_code=exc.code,
+                                safe_message=str(exc),
+                            )
+                            if exc.retryable and attempt_number >= self._retry_policy.max_attempts:
+                                raise RetryExhaustedError(
+                                    code=exc.code,
+                                    message=(
+                                        "The request could not be completed after multiple attempts. "
+                                        "Please try again later."
+                                    ),
+                                    retryable=False,
+                                ) from None
+                            raise
+
+                        retry_to_front = exc.retry_to_front
+                        retry_delay = self._retry_policy.delay_seconds(
+                            attempt_number=attempt_number + 1,
+                            rng=self._rng,
+                        )
+                        if self._retry_deadline_exceeded(started_at, extra_delay_seconds=retry_delay):
+                            self._metrics.job_finished(
+                                provider=provider,
+                                model=model,
+                                operation=operation_name,
+                                outcome="failed",
+                                duration_seconds=asyncio.get_running_loop().time() - started_at,
+                            )
+                            self._log(
+                                logging.ERROR,
+                                "job_failed",
+                                provider=provider,
+                                model=model,
+                                operation=operation_name,
+                                base_job_id=base_job_id,
+                                attempt_number=attempt_number,
+                                user_code="retry_time_budget_exhausted",
+                                safe_message=(
+                                    "The request could not be completed within the retry time limit."
+                                ),
+                            )
+                            raise RetryExhaustedError(
+                                code="retry_time_budget_exhausted",
+                                message=(
+                                    "The request could not be completed within the retry time limit. "
+                                    "Please try again later."
+                                ),
+                                retryable=False,
+                            )
+                        self._metrics.retry_scheduled(
+                            provider=provider,
+                            model=model,
+                            operation=operation_name,
+                            reason=exc.code,
+                            delay_seconds=retry_delay,
+                        )
+                        self._log(
+                            logging.INFO,
+                            "retry_scheduled",
+                            provider=provider,
+                            model=model,
+                            operation=operation_name,
+                            base_job_id=base_job_id,
+                            attempt_number=attempt_number,
+                            retry_delay_seconds=retry_delay,
+                            user_code=exc.code,
+                        )
+                        if retry_delay > 0:
+                            await asyncio.sleep(retry_delay)
+                raise AssertionError("retry loop exhausted unexpectedly")
+            except asyncio.CancelledError:
+                self._metrics.job_finished(
+                    provider=provider,
+                    model=model,
+                    operation=operation_name,
+                    outcome="cancelled",
+                    duration_seconds=asyncio.get_running_loop().time() - started_at,
+                )
+                raise
+
+    async def execute_stream(
+        self,
+        client: ClientT,
+        operation: AsyncStreamOperation[ClientT, ChunkT],
+        *,
+        request: RateLimitedRequest,
+        classify_exception: ExceptionClassifier | None = None,
+        exception_feedback: ExceptionFeedbackFactory = default_exception_feedback,
+    ) -> AsyncIterator[ChunkT]:
+        classifier = classify_exception or default_exception_classifier
+        base_job_id = request.job_id or uuid.uuid4().hex
+        provider = request.provider_name
+        model = request.model
+        operation_name = request.operation_name
+        self._metrics.job_started(provider=provider, model=model, operation=operation_name)
+
+        async def _stream() -> AsyncIterator[ChunkT]:
+            started_at = asyncio.get_running_loop().time()
+            with self._span_recorder.span(
+                "rate_limiter_retry.job",
+                attributes={
+                    "provider": provider,
+                    "model": model,
+                    "operation": operation_name,
+                    "job_id": base_job_id,
+                    "streaming": True,
+                },
+            ):
+                retry_to_front = False
+                for attempt_number in range(1, self._retry_policy.max_attempts + 1):
+                    if self._retry_deadline_exceeded(started_at):
+                        self._metrics.job_finished(
+                            provider=provider,
+                            model=model,
+                            operation=operation_name,
+                            outcome="failed",
+                            duration_seconds=asyncio.get_running_loop().time() - started_at,
+                        )
+                        raise RetryExhaustedError(
+                            code="retry_time_budget_exhausted",
+                            message=(
+                                "The request could not be completed within the retry time limit. "
+                                "Please try again later."
+                            ),
+                            retryable=False,
+                        )
+                    limiter_job_id = f"{base_job_id}-attempt-{attempt_number}"
+                    context = AttemptContext(
+                        request=request,
+                        base_job_id=base_job_id,
+                        limiter_job_id=limiter_job_id,
+                        attempt_number=attempt_number,
+                        max_attempts=self._retry_policy.max_attempts,
+                    )
+                    attempt_started = asyncio.get_running_loop().time()
+                    self._metrics.attempt_started(
+                        provider=provider,
+                        model=model,
+                        operation=operation_name,
+                    )
+                    lease: LeaseLike | None = None
+                    stream_started = False
+                    try:
+                        lease = await self._limiter.acquire(
+                            model=request.model,
+                            limits=request.limits,
+                            estimated_tokens=request.estimated_tokens,
+                            priority=request.priority,
+                            retry_to_front=retry_to_front,
+                            busy_threshold_seconds=request.busy_threshold_seconds,
+                            timeout=request.acquire_timeout_seconds,
+                            job_id=limiter_job_id,
+                        )
+                        stream_result = operation(client, context)
+                        stream = await stream_result if inspect.isawaitable(stream_result) else stream_result
+                        async for chunk in stream:
+                            stream_started = True
+                            yield chunk
+                    except asyncio.CancelledError:
+                        self._metrics.job_finished(
+                            provider=provider,
+                            model=model,
+                            operation=operation_name,
+                            outcome="cancelled",
+                            duration_seconds=asyncio.get_running_loop().time() - started_at,
+                        )
+                        raise
+                    except BaseException as exc:
+                        elapsed_seconds = asyncio.get_running_loop().time() - attempt_started
+                        decision = classifier(exc, context)
+                        if lease is not None:
+                            await self._complete_lease(
+                                lease,
+                                feedback=exception_feedback(exc, context, elapsed_seconds, decision),
+                            )
+                        self._metrics.attempt_finished(
+                            provider=provider,
+                            model=model,
+                            operation=operation_name,
+                            outcome="failed",
+                            duration_seconds=elapsed_seconds,
+                            wait_seconds=None if lease is None else getattr(lease, "waited_seconds", None),
+                        )
+
+                        if stream_started:
+                            self._metrics.job_finished(
+                                provider=provider,
+                                model=model,
+                                operation=operation_name,
+                                outcome="failed",
+                                duration_seconds=asyncio.get_running_loop().time() - started_at,
+                            )
+                            self._log(
+                                logging.ERROR,
+                                "job_failed",
+                                provider=provider,
+                                model=model,
+                                operation=operation_name,
+                                base_job_id=base_job_id,
+                                attempt_number=attempt_number,
+                                user_code="stream_interrupted",
+                                safe_message="The streamed response ended unexpectedly.",
+                                streaming=True,
+                            )
+                            raise StreamInterruptedError(
+                                code="stream_interrupted",
+                                message="The streamed response ended unexpectedly.",
+                                retryable=False,
+                            ) from None
+
+                        user_error = UserVisibleError(
+                            code=decision.user_code,
+                            message=decision.user_message,
+                            retryable=decision.retryable,
+                            retry_to_front=decision.retry_to_front,
+                        )
+                        if not decision.retryable or attempt_number >= self._retry_policy.max_attempts:
+                            self._metrics.job_finished(
+                                provider=provider,
+                                model=model,
+                                operation=operation_name,
+                                outcome="failed",
+                                duration_seconds=asyncio.get_running_loop().time() - started_at,
+                            )
+                            self._log(
+                                logging.ERROR,
+                                "job_failed",
+                                provider=provider,
+                                model=model,
+                                operation=operation_name,
+                                base_job_id=base_job_id,
+                                attempt_number=attempt_number,
+                                user_code=decision.user_code,
+                                safe_message=decision.user_message,
+                                streaming=True,
+                            )
+                            if decision.retryable and attempt_number >= self._retry_policy.max_attempts:
+                                raise RetryExhaustedError(
+                                    code=decision.user_code,
+                                    message=(
+                                        "The request could not be completed after multiple attempts. "
+                                        "Please try again later."
+                                    ),
+                                    retryable=False,
+                                ) from None
+                            raise user_error from None
+                        retry_to_front = user_error.retry_to_front
+                        retry_delay = self._retry_policy.delay_seconds(
+                            attempt_number=attempt_number + 1,
+                            rng=self._rng,
+                        )
+                        if self._retry_deadline_exceeded(started_at, extra_delay_seconds=retry_delay):
+                            self._metrics.job_finished(
+                                provider=provider,
+                                model=model,
+                                operation=operation_name,
+                                outcome="failed",
+                                duration_seconds=asyncio.get_running_loop().time() - started_at,
+                            )
+                            raise RetryExhaustedError(
+                                code="retry_time_budget_exhausted",
+                                message=(
+                                    "The request could not be completed within the retry time limit. "
+                                    "Please try again later."
+                                ),
+                                retryable=False,
+                            )
+                        self._metrics.retry_scheduled(
+                            provider=provider,
+                            model=model,
+                            operation=operation_name,
+                            reason=decision.user_code,
+                            delay_seconds=retry_delay,
+                        )
+                        if retry_delay > 0:
+                            await asyncio.sleep(retry_delay)
+                        continue
+
+                    elapsed_seconds = asyncio.get_running_loop().time() - attempt_started
+                    try:
+                        await self._complete_lease(
+                            lease,
+                            feedback=CompletionFeedback(elapsed_seconds=elapsed_seconds),
+                        )
+                    except asyncio.CancelledError:
+                        self._metrics.job_finished(
+                            provider=provider,
+                            model=model,
+                            operation=operation_name,
+                            outcome="cancelled",
+                            duration_seconds=asyncio.get_running_loop().time() - started_at,
+                        )
+                        raise
+                    except BaseException as exc:
+                        self._metrics.attempt_finished(
+                            provider=provider,
+                            model=model,
+                            operation=operation_name,
+                            outcome="failed",
+                            duration_seconds=elapsed_seconds,
+                            wait_seconds=getattr(lease, "waited_seconds", None),
+                        )
+                        self._metrics.job_finished(
+                            provider=provider,
+                            model=model,
+                            operation=operation_name,
+                            outcome="failed",
+                            duration_seconds=asyncio.get_running_loop().time() - started_at,
+                        )
+                        self._log(
+                            logging.ERROR,
+                            "attempt_finalization_failed",
+                            provider=provider,
+                            model=model,
+                            operation=operation_name,
+                            base_job_id=base_job_id,
+                            limiter_job_id=limiter_job_id,
+                            attempt_number=attempt_number,
+                            error_type=type(exc).__name__,
+                            user_code="internal_finalization_failure",
+                            safe_message=self._internal_finalization_message(streaming=True),
+                            streaming=True,
+                        )
+                        raise UserVisibleError(
+                            code="internal_finalization_failure",
+                            message=self._internal_finalization_message(streaming=True),
+                            retryable=False,
+                        ) from None
+
+                    self._metrics.attempt_finished(
+                        provider=provider,
+                        model=model,
+                        operation=operation_name,
+                        outcome="success",
+                        duration_seconds=elapsed_seconds,
+                        wait_seconds=getattr(lease, "waited_seconds", None),
+                    )
+                    self._metrics.job_finished(
+                        provider=provider,
+                        model=model,
+                        operation=operation_name,
+                        outcome="success",
+                        duration_seconds=asyncio.get_running_loop().time() - started_at,
+                    )
+                    self._log(
+                        logging.INFO,
+                        "job_succeeded",
+                        provider=provider,
+                        model=model,
+                        operation=operation_name,
+                        base_job_id=base_job_id,
+                        attempt_number=attempt_number,
+                        wait_seconds=getattr(lease, "waited_seconds", None),
+                        execution_seconds=elapsed_seconds,
+                        streaming=True,
+                    )
+                    return
+
+        return _stream()
+
+    async def _execute_attempt(
+        self,
+        client: ClientT,
+        operation: AsyncOperation[ClientT, ResultT],
+        *,
+        request: RateLimitedRequest,
+        base_job_id: str,
+        attempt_number: int,
+        retry_to_front: bool,
+        classifier: ExceptionClassifier,
+        result_feedback: ResultFeedbackFactory[ResultT],
+        exception_feedback: ExceptionFeedbackFactory,
+    ) -> SuccessfulAttempt[ResultT]:
+        limiter_job_id = f"{base_job_id}-attempt-{attempt_number}"
+        context = AttemptContext(
+            request=request,
+            base_job_id=base_job_id,
+            limiter_job_id=limiter_job_id,
+            attempt_number=attempt_number,
+            max_attempts=self._retry_policy.max_attempts,
+        )
+        provider = request.provider_name
+        model = request.model
+        operation_name = request.operation_name
+        started_at = asyncio.get_running_loop().time()
+
+        self._metrics.attempt_started(provider=provider, model=model, operation=operation_name)
+        with self._span_recorder.span(
+            "rate_limiter_retry.attempt",
+            attributes={
+                "provider": provider,
+                "model": model,
+                "operation": operation_name,
+                "job_id": base_job_id,
+                "attempt_number": attempt_number,
+            },
+        ):
+            lease: LeaseLike | None = None
+            try:
+                lease = await self._limiter.acquire(
+                    model=request.model,
+                    limits=request.limits,
+                    estimated_tokens=request.estimated_tokens,
+                    priority=request.priority,
+                    retry_to_front=retry_to_front,
+                    busy_threshold_seconds=request.busy_threshold_seconds,
+                    timeout=request.acquire_timeout_seconds,
+                    job_id=limiter_job_id,
+                )
+                operation_result = operation(client, context)
+                result = await operation_result if inspect.isawaitable(operation_result) else operation_result
+            except BaseException as exc:
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                elapsed_seconds = asyncio.get_running_loop().time() - started_at
+                decision = classifier(exc, context)
+                if lease is not None:
+                    await self._complete_lease(
+                        lease,
+                        feedback=exception_feedback(exc, context, elapsed_seconds, decision),
+                    )
+                self._metrics.attempt_finished(
+                    provider=provider,
+                    model=model,
+                    operation=operation_name,
+                    outcome="failed",
+                    duration_seconds=elapsed_seconds,
+                    wait_seconds=None if lease is None else getattr(lease, "waited_seconds", None),
+                )
+                self._log(
+                    logging.WARNING if decision.retryable else logging.ERROR,
+                    "attempt_failed",
+                    provider=provider,
+                    model=model,
+                    operation=operation_name,
+                    base_job_id=base_job_id,
+                    limiter_job_id=limiter_job_id,
+                    attempt_number=attempt_number,
+                    error_type=type(exc).__name__,
+                    retryable=decision.retryable,
+                    user_code=decision.user_code,
+                    safe_message=decision.user_message,
+                )
+                raise UserVisibleError(
+                    code=decision.user_code,
+                    message=decision.user_message,
+                    retryable=decision.retryable,
+                    retry_to_front=decision.retry_to_front,
+                ) from None
+
+            elapsed_seconds = asyncio.get_running_loop().time() - started_at
+            try:
+                await self._complete_lease(
+                    lease,
+                    feedback=result_feedback(result, context, elapsed_seconds),
+                )
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:
+                self._metrics.attempt_finished(
+                    provider=provider,
+                    model=model,
+                    operation=operation_name,
+                    outcome="failed",
+                    duration_seconds=elapsed_seconds,
+                    wait_seconds=getattr(lease, "waited_seconds", None),
+                )
+                self._log(
+                    logging.ERROR,
+                    "attempt_finalization_failed",
+                    provider=provider,
+                    model=model,
+                    operation=operation_name,
+                    base_job_id=base_job_id,
+                    limiter_job_id=limiter_job_id,
+                    attempt_number=attempt_number,
+                    error_type=type(exc).__name__,
+                    user_code="internal_finalization_failure",
+                    safe_message=self._internal_finalization_message(),
+                )
+                raise UserVisibleError(
+                    code="internal_finalization_failure",
+                    message=self._internal_finalization_message(),
+                    retryable=False,
+                ) from None
+
+            self._metrics.attempt_finished(
+                provider=provider,
+                model=model,
+                operation=operation_name,
+                outcome="success",
+                duration_seconds=elapsed_seconds,
+                wait_seconds=getattr(lease, "waited_seconds", None),
+            )
+            return SuccessfulAttempt(
+                result=result,
+                elapsed_seconds=elapsed_seconds,
+                wait_seconds=getattr(lease, "waited_seconds", None),
+            )
+
+    async def _complete_lease(
+        self,
+        lease: LeaseLike,
+        *,
+        feedback: CompletionFeedback | None,
+    ) -> None:
+        await lease.complete(feedback)
+
+    def _log(self, level: int, event: str, **fields: Any) -> None:
+        self._logger.log(level, event, extra={"event": event, **fields})
+
+    def _internal_finalization_message(self, *, streaming: bool = False) -> str:
+        if streaming:
+            return (
+                "The streamed response completed but the client could not finalize it safely. "
+                "Verify the result before retrying."
+            )
+        return (
+            "The request completed but the client could not finalize it safely. "
+            "Verify the result before retrying."
+        )
+
+    def _retry_deadline_exceeded(
+        self,
+        started_at: float,
+        *,
+        extra_delay_seconds: float = 0.0,
+    ) -> bool:
+        max_elapsed_seconds = self._retry_policy.max_elapsed_seconds
+        if max_elapsed_seconds is None:
+            return False
+        elapsed_seconds = asyncio.get_running_loop().time() - started_at
+        return (elapsed_seconds + extra_delay_seconds) >= max_elapsed_seconds

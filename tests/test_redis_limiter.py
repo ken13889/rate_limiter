@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from typing import Any
 
 import pytest
 
@@ -13,11 +14,62 @@ from essential_rate_limiter import (
     ConfigurationMismatchError,
     CoordinationStateLostError,
     DistributedRateLimiter,
+    JobResolutionError,
     ModelBusyError,
     ModelLimits,
     RedisLimiterSettings,
 )
 from essential_rate_limiter.redis_backend import RedisBackend
+
+
+async def _redis_now_ms(redis_client: object) -> int:
+    seconds, microseconds = await redis_client.time()
+    return (int(seconds) * 1000) + int(microseconds // 1000)
+
+
+def test_normalize_redis_url_rewrites_windows_localhost() -> None:
+    original_name = redis_backend_module.os.name
+    redis_backend_module.os.name = "nt"
+    try:
+        assert (
+            redis_backend_module._normalize_redis_url(
+                "redis://user:pass@localhost:6379/15?decode_responses=true"
+            )
+            == "redis://user:pass@127.0.0.1:6379/15?decode_responses=true"
+        )
+    finally:
+        redis_backend_module.os.name = original_name
+
+
+def test_normalize_redis_url_leaves_non_windows_urls_unchanged() -> None:
+    original_name = redis_backend_module.os.name
+    redis_backend_module.os.name = "posix"
+    try:
+        assert (
+            redis_backend_module._normalize_redis_url("redis://localhost:6379/15")
+            == "redis://localhost:6379/15"
+        )
+    finally:
+        redis_backend_module.os.name = original_name
+
+
+@pytest.mark.parametrize(
+    ("rpd", "expected_exception", "message"),
+    [
+        pytest.param(1.5, TypeError, "rpd must be an integer", id="fractional-float"),
+        pytest.param(float("inf"), TypeError, "rpd must be an integer", id="infinite-float"),
+        pytest.param("3", TypeError, "rpd must be an integer", id="string"),
+        pytest.param(True, TypeError, "rpd must be an integer", id="bool"),
+        pytest.param(0, ValueError, "rpd must be > 0", id="zero"),
+    ],
+)
+def test_model_limits_reject_invalid_rpd_values(
+    rpd: object,
+    expected_exception: type[Exception],
+    message: str,
+) -> None:
+    with pytest.raises(expected_exception, match=message):
+        ModelLimits(rpd=rpd)  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio
@@ -111,18 +163,72 @@ async def test_busy_error_is_raised_when_eta_exceeds_threshold(
         estimated_tokens=1,
         job_id="rpd-1",
     )
+    second = await limiter_one.acquire(
+        model="gpt-5-mini",
+        limits=limits,
+        estimated_tokens=1,
+        job_id="rpd-2",
+    )
 
-    with pytest.raises(ModelBusyError) as exc_info:
-        await limiter_two.acquire(
-            model="gpt-5-mini",
-            limits=limits,
-            estimated_tokens=1,
-            busy_threshold_seconds=1_800,
-            job_id="rpd-2",
-        )
+    try:
+        with pytest.raises(ModelBusyError) as exc_info:
+            await limiter_two.acquire(
+                model="gpt-5-mini",
+                limits=limits,
+                estimated_tokens=1,
+                busy_threshold_seconds=1_800,
+                job_id="rpd-3",
+            )
 
-    assert exc_info.value.eta_seconds > 1_800
-    await first.release()
+        assert exc_info.value.eta_seconds > 1_800
+    finally:
+        await first.release()
+        await second.release()
+
+
+@pytest.mark.asyncio
+async def test_rpd_queue_waits_for_next_reset_when_eta_is_within_threshold(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+) -> None:
+    limiter_one, _, _, redis_client = redis_limiters
+    limits = ModelLimits(rpd=1)
+    model = "gpt-5-rpd-reset-wait"
+    state_key = limiter_one._backend._keys(model)[0]
+    now_ms = await _redis_now_ms(redis_client)
+    reset_at_ms = now_ms + 150
+
+    await redis_client.hset(
+        state_key,
+        mapping={
+            "model": model,
+            "config_signature": limits.config_signature,
+            "idle_ttl_ms": 60_000,
+            "rpd": 1,
+            "request_next_free_ms": 0,
+            "token_next_free_ms": 0,
+            "day_bucket": 1,
+            "day_count": 1,
+            "day_reset_at_ms": reset_at_ms,
+            "day_next_free_ms": reset_at_ms,
+            "queue_seq": 0,
+        },
+    )
+
+    started_at = time.perf_counter()
+    lease = await limiter_one.acquire(
+        model=model,
+        limits=limits,
+        estimated_tokens=1,
+        busy_threshold_seconds=1.0,
+        job_id="rpd-reset-job",
+    )
+    elapsed_seconds = time.perf_counter() - started_at
+
+    try:
+        assert elapsed_seconds >= 0.1
+        assert lease.waited_seconds >= 0.1
+    finally:
+        await lease.release()
 
 
 @pytest.mark.asyncio
@@ -676,6 +782,40 @@ async def test_snapshot_does_not_shorten_model_ttl(
 
 
 @pytest.mark.asyncio
+async def test_snapshot_uses_dedicated_script_without_cleanup_or_client_pipeline(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limiter_one, _, _, _ = redis_limiters
+    limits = ModelLimits(rpm=60, tpm=1_000_000)
+    lease = await limiter_one.acquire(
+        model="gpt-5-mini",
+        limits=limits,
+        estimated_tokens=1,
+        job_id="snapshot-fast-path",
+    )
+
+    async def _unexpected_cleanup(*args: object, **kwargs: object) -> list[object]:
+        del args, kwargs
+        raise AssertionError("snapshot should not call cleanup script")
+
+    def _unexpected_pipeline(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        raise AssertionError("snapshot should not build a client pipeline")
+
+    monkeypatch.setattr(limiter_one._backend, "_cleanup_script", _unexpected_cleanup)
+    monkeypatch.setattr(limiter_one._backend._client, "pipeline", _unexpected_pipeline)
+
+    try:
+        snapshot = await limiter_one.snapshot(model="gpt-5-mini")
+    finally:
+        await lease.release()
+
+    assert snapshot.running_count == 1
+    assert snapshot.next_request_free_in_seconds > 0.0
+
+
+@pytest.mark.asyncio
 async def test_estimate_is_read_only_and_does_not_consume_capacity(
     redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
 ) -> None:
@@ -706,6 +846,150 @@ async def test_estimate_is_read_only_and_does_not_consume_capacity(
 
     assert lease.waited_seconds == pytest.approx(0.0, abs=0.1)
     await lease.release()
+
+
+@pytest.mark.asyncio
+async def test_stats_uses_snapshot_based_monitoring_without_exact_estimate_script(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limiter_one, _, _, _ = redis_limiters
+    limits = ModelLimits(rpm=60, tpm=1_000_000)
+
+    lease = await limiter_one.acquire(
+        model="gpt-5-mini",
+        limits=limits,
+        estimated_tokens=1,
+        job_id="stats-snapshot-path",
+    )
+
+    async def _unexpected_estimate_once(**kwargs: object) -> list[object]:
+        del kwargs
+        raise AssertionError("stats() should not call the exact estimate script")
+
+    monkeypatch.setattr(limiter_one._backend, "_estimate_once", _unexpected_estimate_once)
+
+    try:
+        estimate, snapshot = await limiter_one.stats(
+            model="gpt-5-mini",
+            limits=limits,
+            estimated_tokens=1,
+        )
+    finally:
+        await lease.release()
+
+    assert snapshot.running_count == 1
+    assert estimate.queue_position == 1
+    assert estimate.eta_seconds > 0.0
+
+
+@pytest.mark.asyncio
+async def test_stats_uses_single_snapshot_payload_without_follow_up_state_read(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limiter_one, _, _, _ = redis_limiters
+    limits = ModelLimits()
+    backend = limiter_one._backend
+    original_snapshot_script = backend._snapshot_script
+    hgetall_calls = 0
+
+    async def _mutating_snapshot_script(*, keys: list[str], args: list[str], client: object) -> list[object]:
+        del keys, args, client
+        return [
+            "snapshot",
+            1_000_000,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            "adaptive",
+            0,
+            0,
+            30.0,
+            25.0,
+            256.0,
+            256.0,
+        ]
+
+    async def _unexpected_hgetall(*args: object, **kwargs: object) -> dict[str, object]:
+        del args, kwargs
+        nonlocal hgetall_calls
+        hgetall_calls += 1
+        return {
+            "adaptive_rpm": "2",
+            "adaptive_avg_ms_per_token": "1000",
+            "adaptive_avg_service_tokens": "1000",
+            "adaptive_avg_output_tokens": "1000",
+        }
+
+    monkeypatch.setattr(backend, "_snapshot_script", _mutating_snapshot_script)
+    monkeypatch.setattr(backend._client, "hgetall", _unexpected_hgetall)
+
+    estimate, snapshot = await limiter_one.stats(
+        model="gpt-5-mini",
+        limits=limits,
+        estimated_tokens=1,
+    )
+
+    assert hgetall_calls == 0
+    assert snapshot.priority_depth == 0
+    assert snapshot.standard_depth == 1
+    assert estimate.queue_position == 2
+    assert estimate.eta_seconds == pytest.approx(2.0)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_model_returns_script_snapshot_without_follow_up_snapshot_read(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limiter_one, _, namespace, redis_client = redis_limiters
+    limits = ModelLimits(rpm=60, tpm=1_000_000)
+    backend = limiter_one._backend
+    _, _, standard_key, queued_lease_key, running_key = backend._keys("gpt-5-mini")
+    now_ms = await _redis_now_ms(redis_client)
+
+    lease = await limiter_one.acquire(
+        model="gpt-5-mini",
+        limits=limits,
+        estimated_tokens=1,
+        job_id="cleanup-live-running",
+    )
+
+    await redis_client.hset(
+        f"{namespace}:job:cleanup-expired-queued",
+        mapping={
+            "model": "gpt-5-mini",
+            "estimated_tokens": 1,
+            "priority": "0",
+            "submitted_at_ms": now_ms - 1000,
+            "state": "queued",
+            "seq": 999,
+        },
+    )
+    await redis_client.zadd(standard_key, {"cleanup-expired-queued": 999})
+    await redis_client.zadd(queued_lease_key, {"cleanup-expired-queued": now_ms - 1})
+    await redis_client.expire(f"{namespace}:job:cleanup-expired-queued", 60)
+
+    async def _unexpected_snapshot_once(*, model: str) -> list[object]:
+        raise AssertionError(f"cleanup_model should not call snapshot after cleanup for {model}")
+
+    monkeypatch.setattr(backend, "_snapshot_once", _unexpected_snapshot_once)
+
+    try:
+        snapshot = await limiter_one.cleanup_model(model="gpt-5-mini", limits=limits)
+        assert snapshot.priority_depth == 0
+        assert snapshot.standard_depth == 0
+        assert snapshot.running_count == 1
+        assert snapshot.next_request_free_in_seconds > 0.0
+        assert await redis_client.zcard(standard_key) == 0
+        assert await redis_client.zcard(queued_lease_key) == 0
+        assert await redis_client.zcard(running_key) == 1
+    finally:
+        await lease.release()
 
 
 @pytest.mark.asyncio
@@ -761,6 +1045,317 @@ async def test_release_uses_job_model_when_caller_passes_wrong_model(
     assert await redis_client.exists(f"{namespace}:job:wrong-model-release") == 0
     assert await redis_client.zrange(limiter_one._backend._keys("model-a")[4], 0, -1) == []
     assert await redis_client.zrange(limiter_one._backend._keys("model-b")[4], 0, -1) == []
+
+
+@pytest.mark.asyncio
+async def test_release_returns_false_for_missing_job(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+) -> None:
+    limiter_one, _, _, _ = redis_limiters
+
+    assert await limiter_one.release("missing-release-job") is False
+    assert await limiter_one.release("missing-release-job", model="model-a") is False
+
+
+@pytest.mark.asyncio
+async def test_release_skips_model_lookup_when_caller_passes_correct_model(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limiter_one, _, _, _ = redis_limiters
+    limits = ModelLimits(rpm=60)
+
+    await limiter_one.acquire(
+        model="model-a",
+        limits=limits,
+        estimated_tokens=1,
+        job_id="correct-model-release",
+    )
+
+    async def _unexpected_lookup(job_id: str) -> str | None:
+        raise AssertionError(f"unexpected model lookup for {job_id}")
+
+    monkeypatch.setattr(limiter_one._backend, "_find_model_for_job", _unexpected_lookup)
+
+    assert await limiter_one.release("correct-model-release", model="model-a") is True
+
+
+@pytest.mark.asyncio
+async def test_complete_skips_model_lookup_when_caller_passes_correct_model(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limiter_one, _, _, _ = redis_limiters
+    limits = ModelLimits()
+    lease = await limiter_one.acquire(
+        model="model-a",
+        limits=limits,
+        estimated_tokens=10,
+        job_id="correct-model-complete",
+    )
+
+    async def _unexpected_lookup(job_id: str) -> str | None:
+        raise AssertionError(f"unexpected model lookup for {job_id}")
+
+    monkeypatch.setattr(limiter_one._backend, "_find_model_for_job", _unexpected_lookup)
+
+    assert (
+        await lease.complete(CompletionFeedback(output_tokens=10, elapsed_seconds=1.0)) is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_complete_returns_false_for_missing_job(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+) -> None:
+    limiter_one, _, _, _ = redis_limiters
+
+    assert await limiter_one.complete("missing-complete-job") is False
+    assert await limiter_one.complete("missing-complete-job", model="model-a") is False
+
+
+@pytest.mark.asyncio
+async def test_fixed_complete_extends_token_clock_when_actual_total_exceeds_estimate(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+) -> None:
+    limiter_one, _, _, redis_client = redis_limiters
+    limits = ModelLimits(tpm=600)
+    model = "fixed-token-overrun"
+    state_key = limiter_one._backend._keys(model)[0]
+
+    lease = await limiter_one.acquire(
+        model=model,
+        limits=limits,
+        estimated_tokens=10,
+        job_id="fixed-token-overrun-1",
+    )
+    before_complete_ms = int(await redis_client.hget(state_key, "token_next_free_ms"))
+
+    try:
+        await lease.complete(CompletionFeedback(total_tokens=25, elapsed_seconds=1.0))
+        after_complete_ms = int(await redis_client.hget(state_key, "token_next_free_ms"))
+        assert after_complete_ms >= before_complete_ms + 1_400
+    except Exception:
+        await lease.release()
+        raise
+
+
+@pytest.mark.asyncio
+async def test_fixed_complete_refunds_token_clock_when_actual_total_is_lower_than_estimate(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+) -> None:
+    limiter_one, _, _, redis_client = redis_limiters
+    limits = ModelLimits(tpm=600)
+    model = "fixed-token-refund"
+    state_key = limiter_one._backend._keys(model)[0]
+
+    lease = await limiter_one.acquire(
+        model=model,
+        limits=limits,
+        estimated_tokens=25,
+        job_id="fixed-token-refund-1",
+    )
+    before_complete_ms = int(await redis_client.hget(state_key, "token_next_free_ms"))
+
+    try:
+        await lease.complete(CompletionFeedback(total_tokens=10, elapsed_seconds=1.0))
+        after_complete_ms = int(await redis_client.hget(state_key, "token_next_free_ms"))
+        assert after_complete_ms <= before_complete_ms - 1_400
+    except Exception:
+        await lease.release()
+        raise
+
+
+@pytest.mark.asyncio
+async def test_fixed_complete_does_not_refund_token_clock_for_zero_total_tokens(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+) -> None:
+    limiter_one, _, _, redis_client = redis_limiters
+    limits = ModelLimits(tpm=600)
+    model = "fixed-token-zero-total"
+    state_key = limiter_one._backend._keys(model)[0]
+
+    lease = await limiter_one.acquire(
+        model=model,
+        limits=limits,
+        estimated_tokens=25,
+        job_id="fixed-token-zero-total-1",
+    )
+    before_complete_ms = int(await redis_client.hget(state_key, "token_next_free_ms"))
+
+    try:
+        await lease.complete(CompletionFeedback(total_tokens=0, elapsed_seconds=1.0))
+        after_complete_ms = int(await redis_client.hget(state_key, "token_next_free_ms"))
+        assert after_complete_ms == before_complete_ms
+    except Exception:
+        await lease.release()
+        raise
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_uses_cached_idle_ttl_without_extra_model_reads(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limiter_one, _, _, _ = redis_limiters
+    limits = ModelLimits(rpm=60)
+    lease = await limiter_one.acquire(
+        model="model-a",
+        limits=limits,
+        estimated_tokens=1,
+        job_id="correct-model-heartbeat",
+    )
+
+    assert lease._idle_ttl_ms is not None
+
+    async def _unexpected_lookup(job_id: str) -> str | None:
+        raise AssertionError(f"unexpected model lookup for {job_id}")
+
+    async def _unexpected_idle_ttl_lookup(
+        model: str,
+        *,
+        default_ms: int | None = None,
+    ) -> int:
+        del default_ms
+        raise AssertionError(f"unexpected idle ttl lookup for {model}")
+
+    monkeypatch.setattr(limiter_one._backend, "_find_model_for_job", _unexpected_lookup)
+    monkeypatch.setattr(
+        limiter_one._backend,
+        "_model_idle_ttl_ms",
+        _unexpected_idle_ttl_lookup,
+    )
+
+    try:
+        assert (
+            await limiter_one._backend.heartbeat(
+                lease.job_id,
+                model="model-a",
+                idle_ttl_ms=lease._idle_ttl_ms,
+            )
+            is True
+        )
+    finally:
+        await lease.release()
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_returns_false_for_missing_job(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+) -> None:
+    limiter_one, _, _, _ = redis_limiters
+
+    assert await limiter_one._backend.heartbeat("missing-heartbeat-job") is False
+    assert await limiter_one._backend.heartbeat("missing-heartbeat-job", model="model-a") is False
+
+
+@pytest.mark.asyncio
+async def test_release_raises_job_resolution_error_when_lookup_fails_after_missing_model_mismatch(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limiter_one, _, _, _ = redis_limiters
+    limits = ModelLimits(rpm=60)
+
+    lease = await limiter_one.acquire(
+        model="model-a",
+        limits=limits,
+        estimated_tokens=1,
+        job_id="release-resolution-error",
+    )
+
+    async def _failing_lookup(job_id: str) -> str | None:
+        raise RuntimeError(f"lookup failed for {job_id}")
+
+    monkeypatch.setattr(limiter_one._backend, "_find_model_for_job", _failing_lookup)
+
+    try:
+        with pytest.raises(JobResolutionError):
+            await limiter_one.release("release-resolution-error", model="model-b")
+    finally:
+        await lease.release()
+
+
+@pytest.mark.asyncio
+async def test_complete_raises_job_resolution_error_when_mismatch_cannot_be_verified(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limiter_one, _, _, _ = redis_limiters
+    limits = ModelLimits()
+    lease = await limiter_one.acquire(
+        model="model-a",
+        limits=limits,
+        estimated_tokens=10,
+        job_id="complete-resolution-error",
+    )
+
+    async def _find_other_model(job_id: str) -> str | None:
+        del job_id
+        return "model-a"
+
+    async def _missing_complete_for_model(
+        *,
+        job_id: str,
+        model: str,
+        feedback: CompletionFeedback | None,
+    ) -> list[Any]:
+        del job_id, feedback
+        if model == "model-b":
+            return ["model_mismatch"]
+        return ["missing"]
+
+    monkeypatch.setattr(limiter_one._backend, "_find_model_for_job", _find_other_model)
+    monkeypatch.setattr(limiter_one._backend, "_complete_for_model", _missing_complete_for_model)
+
+    try:
+        with pytest.raises(JobResolutionError):
+            await limiter_one.complete(
+                "complete-resolution-error",
+                model="model-b",
+                feedback=CompletionFeedback(elapsed_seconds=1.0),
+            )
+    finally:
+        await lease.release()
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_raises_job_resolution_error_when_mismatch_cannot_be_verified(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limiter_one, _, _, _ = redis_limiters
+    limits = ModelLimits(rpm=60)
+    lease = await limiter_one.acquire(
+        model="model-a",
+        limits=limits,
+        estimated_tokens=1,
+        job_id="heartbeat-resolution-error",
+    )
+
+    async def _find_other_model(job_id: str) -> str | None:
+        del job_id
+        return "model-a"
+
+    async def _missing_heartbeat_for_model(*, job_id: str, model: str, idle_ttl_ms: int) -> list[Any]:
+        del job_id, idle_ttl_ms
+        if model == "model-b":
+            return ["model_mismatch"]
+        return ["missing"]
+
+    monkeypatch.setattr(limiter_one._backend, "_find_model_for_job", _find_other_model)
+    monkeypatch.setattr(limiter_one._backend, "_heartbeat_for_model", _missing_heartbeat_for_model)
+
+    try:
+        with pytest.raises(JobResolutionError):
+            assert lease._idle_ttl_ms is not None
+            await limiter_one._backend.heartbeat(
+                "heartbeat-resolution-error",
+                model="model-b",
+                idle_ttl_ms=lease._idle_ttl_ms,
+            )
+    finally:
+        await lease.release()
 
 
 @pytest.mark.asyncio
@@ -1011,6 +1606,62 @@ async def test_idle_ttl_must_exceed_active_lease_and_poll_intervals() -> None:
 
 
 @pytest.mark.asyncio
+async def test_busy_threshold_must_be_finite_for_estimate_and_stats() -> None:
+    limiter = DistributedRateLimiter.redis_from_url(
+        "redis://localhost:6379/15",
+        namespace=f"erl-finite-busy-threshold-{uuid.uuid4().hex}",
+    )
+
+    try:
+        with pytest.raises(ValueError, match="busy_threshold_seconds must be finite"):
+            await limiter.estimate(
+                model="gpt-5-mini",
+                limits=ModelLimits(rpm=60),
+                estimated_tokens=1,
+                busy_threshold_seconds=float("nan"),
+            )
+
+        with pytest.raises(ValueError, match="busy_threshold_seconds must be finite"):
+            await limiter.stats(
+                model="gpt-5-adaptive-estimate",
+                limits=ModelLimits(),
+                estimated_tokens=1,
+                busy_threshold_seconds=float("inf"),
+            )
+    finally:
+        await limiter.aclose()
+
+
+@pytest.mark.asyncio
+async def test_acquire_timeout_must_be_finite_and_nonnegative() -> None:
+    limiter = DistributedRateLimiter.redis_from_url(
+        "redis://localhost:6379/15",
+        namespace=f"erl-finite-timeout-{uuid.uuid4().hex}",
+    )
+
+    try:
+        with pytest.raises(ValueError, match="timeout must be finite"):
+            await limiter.acquire(
+                model="gpt-5-mini",
+                limits=ModelLimits(),
+                estimated_tokens=1,
+                timeout=float("nan"),
+                job_id="non-finite-timeout",
+            )
+
+        with pytest.raises(ValueError, match="timeout must be >= 0"):
+            await limiter.acquire(
+                model="gpt-5-mini",
+                limits=ModelLimits(rpm=600),
+                estimated_tokens=1,
+                timeout=-1.0,
+                job_id="negative-timeout",
+            )
+    finally:
+        await limiter.aclose()
+
+
+@pytest.mark.asyncio
 async def test_adaptive_mode_estimates_queue_time_without_explicit_vendor_limits(
     redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
 ) -> None:
@@ -1040,6 +1691,97 @@ async def test_adaptive_mode_estimates_queue_time_without_explicit_vendor_limits
 
 
 @pytest.mark.asyncio
+async def test_adaptive_running_expected_index_tracks_running_jobs(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+    redis_client: object,
+) -> None:
+    limiter_one, _, _, _ = redis_limiters
+    limits = ModelLimits()
+    model = "gpt-5-adaptive-running-index"
+    running_expected_key = limiter_one._backend._running_expected_key(model)
+
+    lease = await limiter_one.acquire(
+        model=model,
+        limits=limits,
+        estimated_tokens=10,
+        job_id="adaptive-running-index-1",
+    )
+
+    assert await redis_client.zrange(running_expected_key, 0, -1) == [lease.job_id]
+
+    await lease.complete(CompletionFeedback(output_tokens=10, elapsed_seconds=0.5))
+
+    assert await redis_client.zrange(running_expected_key, 0, -1) == []
+
+
+@pytest.mark.asyncio
+async def test_adaptive_running_heartbeat_extends_overdue_expected_finish(
+    redis_client: object,
+) -> None:
+    namespace = f"erl-adaptive-running-heartbeat-{uuid.uuid4().hex}"
+    settings = RedisLimiterSettings(
+        namespace=namespace,
+        queued_lease_seconds=0.2,
+        running_lease_seconds=1.0,
+        heartbeat_interval_seconds=0.1,
+        min_poll_seconds=0.01,
+        max_poll_seconds=0.05,
+    )
+    backend = RedisBackend.from_url(
+        "redis://localhost:6379/15",
+        settings=settings,
+    )
+    limiter = DistributedRateLimiter(backend)
+    model = "gpt-5-adaptive-heartbeat-extension"
+    limits = ModelLimits(idle_ttl_seconds=1.2)
+    running_expected_key = backend._running_expected_key(model)
+    job_key = f"{namespace}:job:adaptive-heartbeat-extension-1"
+
+    try:
+        lease = await limiter.acquire(
+            model=model,
+            limits=limits,
+            estimated_tokens=1,
+            job_id="adaptive-heartbeat-extension-1",
+        )
+        await lease._stop_heartbeat_task()
+
+        overdue_expected_finish_ms = (await _redis_now_ms(redis_client)) - 50
+        await redis_client.hset(job_key, mapping={"expected_finish_ms": overdue_expected_finish_ms})
+        await redis_client.zadd(running_expected_key, {lease.job_id: overdue_expected_finish_ms})
+
+        initial_expected_finish_ms = float(
+            await redis_client.zscore(running_expected_key, lease.job_id)
+        )
+
+        assert lease._idle_ttl_ms is not None
+        assert (
+            await backend.heartbeat(
+                lease.job_id,
+                model=model,
+                idle_ttl_ms=lease._idle_ttl_ms,
+            )
+            is True
+        )
+
+        refreshed_expected_finish_ms = float(
+            await redis_client.zscore(running_expected_key, lease.job_id)
+        )
+
+        assert refreshed_expected_finish_ms > initial_expected_finish_ms
+        assert refreshed_expected_finish_ms > await _redis_now_ms(redis_client)
+    finally:
+        await limiter.aclose()
+        cursor = 0
+        while True:
+            cursor, keys = await redis_client.scan(cursor=cursor, match=f"{namespace}:*", count=100)
+            if keys:
+                await redis_client.delete(*keys)
+            if cursor == 0:
+                break
+
+
+@pytest.mark.asyncio
 async def test_adaptive_success_feedback_updates_service_profile_and_reduces_rpm_after_slowdown(
     redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
 ) -> None:
@@ -1051,16 +1793,21 @@ async def test_adaptive_success_feedback_updates_service_profile_and_reduces_rpm
     lease = await limiter_one.acquire(
         model=model,
         limits=limits,
-        estimated_tokens=10,
+        estimated_tokens=200,
         job_id="adaptive-slow-1",
     )
     initial_rpm = float(await redis_client.hget(state_key, "adaptive_rpm"))
 
-    await lease.complete(CompletionFeedback(output_tokens=10, elapsed_seconds=12.0))
+    await lease.complete(
+        CompletionFeedback(total_tokens=200, output_tokens=10, elapsed_seconds=12.0)
+    )
 
     slowed_rpm = float(await redis_client.hget(state_key, "adaptive_rpm"))
     learned_ms_per_token = float(
         await redis_client.hget(state_key, "adaptive_avg_ms_per_token")
+    )
+    learned_service_tokens = float(
+        await redis_client.hget(state_key, "adaptive_avg_service_tokens")
     )
     learned_output_tokens = float(
         await redis_client.hget(state_key, "adaptive_avg_output_tokens")
@@ -1068,7 +1815,77 @@ async def test_adaptive_success_feedback_updates_service_profile_and_reduces_rpm
 
     assert slowed_rpm < initial_rpm
     assert learned_ms_per_token > 25.0
+    assert learned_ms_per_token < 100.0
+    assert 150.0 < learned_service_tokens < 256.0
     assert 10.0 < learned_output_tokens < 256.0
+
+
+@pytest.mark.asyncio
+async def test_adaptive_success_without_token_counts_uses_estimated_tokens_for_learning(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+) -> None:
+    limiter_one, _, _, redis_client = redis_limiters
+    limits = ModelLimits()
+    model = "gpt-5-adaptive-partial-feedback"
+    state_key = limiter_one._backend._keys(model)[0]
+
+    lease = await limiter_one.acquire(
+        model=model,
+        limits=limits,
+        estimated_tokens=10,
+        job_id="adaptive-partial-feedback-1",
+    )
+    before_rpm = float(await redis_client.hget(state_key, "adaptive_rpm"))
+    before_ms_per_token = float(await redis_client.hget(state_key, "adaptive_avg_ms_per_token"))
+    before_service_tokens = float(
+        await redis_client.hget(state_key, "adaptive_avg_service_tokens")
+    )
+
+    await lease.complete(CompletionFeedback(elapsed_seconds=0.1))
+
+    after_rpm = float(await redis_client.hget(state_key, "adaptive_rpm"))
+    after_ms_per_token = float(await redis_client.hget(state_key, "adaptive_avg_ms_per_token"))
+    after_service_tokens = float(
+        await redis_client.hget(state_key, "adaptive_avg_service_tokens")
+    )
+
+    assert after_rpm > before_rpm
+    assert after_ms_per_token < before_ms_per_token
+    assert after_service_tokens < before_service_tokens
+
+
+@pytest.mark.asyncio
+async def test_adaptive_success_with_zero_elapsed_keeps_ms_per_token_stable(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+) -> None:
+    limiter_one, _, _, redis_client = redis_limiters
+    limits = ModelLimits()
+    model = "gpt-5-adaptive-zero-elapsed"
+    state_key = limiter_one._backend._keys(model)[0]
+
+    lease = await limiter_one.acquire(
+        model=model,
+        limits=limits,
+        estimated_tokens=10,
+        job_id="adaptive-zero-elapsed-1",
+    )
+    before_rpm = float(await redis_client.hget(state_key, "adaptive_rpm"))
+    before_ms_per_token = float(await redis_client.hget(state_key, "adaptive_avg_ms_per_token"))
+    before_service_tokens = float(
+        await redis_client.hget(state_key, "adaptive_avg_service_tokens")
+    )
+
+    await lease.complete(CompletionFeedback(total_tokens=10, elapsed_seconds=0.0))
+
+    after_rpm = float(await redis_client.hget(state_key, "adaptive_rpm"))
+    after_ms_per_token = float(await redis_client.hget(state_key, "adaptive_avg_ms_per_token"))
+    after_service_tokens = float(
+        await redis_client.hget(state_key, "adaptive_avg_service_tokens")
+    )
+
+    assert after_rpm > before_rpm
+    assert after_ms_per_token == pytest.approx(before_ms_per_token)
+    assert after_service_tokens < before_service_tokens
 
 
 @pytest.mark.asyncio

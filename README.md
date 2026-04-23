@@ -1,202 +1,253 @@
 # Essential Rate Limiter
 
-`essential-rate-limiter` is a smaller replacement for the current limiter. It keeps only the parts needed to protect a vendor API:
+`essential-rate-limiter` is an async, Redis-backed rate limiter for shared model or API capacity.
 
-- Redis is the only distributed coordination layer.
-- Each model has one shared rate bucket.
-- If you do not know `RPM` / `TPM` / `RPD`, the limiter can switch to an adaptive model-local controller instead of disabling protection entirely.
-- There are only two queue lanes per model: `priority` and `standard`.
-- Priority always runs before standard for the same model.
-- Finished jobs are deleted immediately from Redis.
-- If the estimated start time is too far out, the call is rejected early with a busy error.
-- Stale queued or running entries expire automatically so one escaped worker cannot wedge the model forever.
+It can:
 
-## What This Project Intentionally Does Not Do
+- coordinate rate limits across multiple workers with Redis
+- enforce request, token, and daily budgets per model
+- prioritize urgent work with `priority` and `standard` queue lanes
+- compute an exact queue ETA in Redis during admission
+- reject work early when the computed queue ETA is above a configurable threshold
+- expose cheap snapshot-based monitoring for UI polling without re-running full queue admission logic
+- run in adaptive mode when you do not know the vendor's published limits yet
+- expose queue estimates and monitoring data for each model
 
-- No retry engine.
-- No observability stack.
-- No finished-job history in Redis.
-- No cross-model family abstraction. The caller chooses the shared `model` key directly.
-- No in-memory backend yet. A TODO stub is included so the backend boundary stays clean.
-
-## Core Strategy
-
-For each model, Redis stores:
-
-- One scheduler state hash with three clocks:
-  - request clock for `RPM`
-  - token clock for `TPM`
-  - day clock for `RPD`
-- One priority queue.
-- One standard queue.
-- One queued-job lease set.
-- One running-job lease set.
-
-Admission is a pure scheduling problem:
-
-1. Reap expired queued/running leases.
-2. Put the caller in the chosen queue if not already queued.
-3. Replay only the jobs that are ahead of it.
-4. Compute the earliest start time from the three clocks.
-5. If ETA is above the busy threshold, reject immediately.
-6. If ETA is now, move the job to `running`.
-7. On release, delete the running job immediately.
-
-This means the Redis footprint stays small and self-healing:
-
-- queued jobs are ephemeral
-- running jobs are ephemeral
-- finished jobs do not exist
-- idle model keys expire by TTL
-
-## Adaptive Mode Without Vendor Quotas
-
-If you construct `ModelLimits()` without `rpm`, `tpm`, or `rpd`, the limiter enters an adaptive mode for that model key.
-
-That controller is intentionally conservative and model-local:
-
-- it starts from a safe default request pace
-- it learns average output-token service time from completed jobs
-- it turns that learned request pace plus learned service time into a virtual concurrency cap
-- it estimates queue ETA before admission just like the explicit-quota mode
-- it reduces effective pace when jobs complete much slower than expected
-- it reduces effective pace again when callers report an explicit rate-limit outcome
-
-This is meant for providers such as OpenAI or OpenRouter when the real envelope is partly implicit, partly bursty, or expressed through slowdowns instead of consistent `429`s.
-
-Important tradeoff:
-
-- adaptive mode is best-effort protection, not a mathematically hard vendor limit
-- if you know the real `RPM`, `TPM`, or `RPD`, configure them explicitly
-- adaptive mode becomes materially better when you report actual output tokens on success and explicit rate-limit outcomes on failure
-
-## Important Tradeoff
-
-`RPD` is implemented as a smoothed 24-hour clock (`86400 / RPD`) instead of a midnight reset counter.
-
-That is intentional:
-
-- it keeps ETA calculation simple and deterministic
-- it avoids another Redis data structure
-- it stays on the safe side for vendor protection
-
-If your vendor resets at a specific wall-clock time, this limiter may be slightly conservative, but it will not overshoot the daily envelope.
-
-## Installation
-
-Install name and import name are intentionally different:
-
-- package: `essential-rate-limiter`
-- import: `essential_rate_limiter`
-
-From this folder:
+## Install
 
 ```bash
-cd essential_rate_limiter
-python -m pip install .
+python -m pip install essential-rate-limiter
 ```
 
-Or from anywhere by path:
+Optional extras:
 
-```bash
-python -m pip install path/to/essential_rate_limiter
-```
+- `pip install essential-rate-limiter[observability]` for Prometheus and OpenTelemetry support used by the retry wrapper.
+- `pip install essential-rate-limiter[cookbook]` for the live probe cookbook script.
 
-Then import it with underscores:
+Import with underscores:
 
 ```python
 from essential_rate_limiter import DistributedRateLimiter, ModelLimits
 ```
 
-## Public API
+## Quick Start
+
+Use fixed vendor limits when you know them.
 
 ```python
 from essential_rate_limiter import DistributedRateLimiter, ModelBusyError, ModelLimits
 
-limits = ModelLimits(rpm=600, tpm=120_000, rpd=10_000)
-
 limiter = DistributedRateLimiter.redis_from_url(
-    "redis://localhost:6379/15",
+    "redis://localhost:6379/0",
     namespace="vendor-api",
 )
 
-async with limiter.slot(
+limits = ModelLimits(rpm=600, tpm=120_000, rpd=10_000)
+
+# `rpd` is enforced as a calendar-day quota that resets at midnight UTC.
+# If the quota is exhausted, work can wait in queue until the reset if the ETA
+# stays within your busy threshold; otherwise the limiter rejects it early.
+
+# Input validation is strict at the Python boundary:
+# - `rpm` and `tpm` must be finite values greater than zero when provided
+# - `rpd` must be a positive integer when provided
+# - `idle_ttl_seconds` must be finite and greater than zero
+
+try:
+    async with limiter.slot(
+        model="gpt-5-mini",
+        limits=limits,
+        estimated_tokens=900,
+        priority=False,
+    ):
+        response = await call_vendor()
+except ModelBusyError as exc:
+    print(f"retry later, ETA is about {exc.eta_seconds:.1f}s")
+```
+
+If your provider returns actual usage, prefer calling `lease.complete()` with
+`CompletionFeedback(total_tokens=...)` so fixed TPM enforcement can reconcile
+reserved token debt against real consumption.
+
+If you prefer a helper that wraps acquisition and release for one coroutine, use `run()`:
+
+```python
+result = await limiter.run(
     model="gpt-5-mini",
     limits=limits,
     estimated_tokens=900,
-    priority=True,
-):
-    await call_vendor()
+    operation=call_vendor,
+)
 ```
 
-If you do not know the vendor quotas up front, use adaptive mode:
+## Retry Wrapper
+
+The repository also ships `essential_rate_limiter_retry`, a small retry library that wraps the limiter with bounded retries, sanitized user-visible errors, and optional observability hooks.
+
+Use it when you want provider calls to:
+
+- retry transient transport and server failures
+- requeue rate-limit-related failures at the front of the limiter queue
+- stop retrying after either a maximum attempt count or a total retry time budget
+- emit Prometheus metrics, Loki-friendly JSON logs, and Tempo spans when configured
 
 ```python
-from essential_rate_limiter import CompletionFeedback, DistributedRateLimiter, ModelLimits
+from essential_rate_limiter import DistributedRateLimiter, ModelLimits
+from essential_rate_limiter_retry import RateLimitedRequest, RateLimitedRetryExecutor, RetryPolicy
 
-adaptive_limits = ModelLimits()
-
-async with limiter.slot(
-    model="gpt-5-mini",
-    limits=adaptive_limits,
-    estimated_tokens=900,
-) as lease:
-    response = await call_vendor()
-    await lease.complete(
-        CompletionFeedback(
-            output_tokens=response.output_tokens,
-        )
-    )
-```
-
-`run()` and the `slot()` context manager automatically record elapsed time even if you do not call `complete()` yourself. If you do have the exact output token count, call `complete()` explicitly before exit so the adaptive controller learns from the real value instead of the estimate.
-
-If your provider exposes an explicit rate-limit failure, report that too:
-
-```python
-from essential_rate_limiter import CompletionFeedback, CompletionStatus
-
-lease = await limiter.acquire(
-    model="gpt-5-mini",
-    limits=ModelLimits(),
-    estimated_tokens=900,
+limiter = DistributedRateLimiter.redis_from_url("redis://localhost:6379/0")
+executor = RateLimitedRetryExecutor(
+    limiter,
+    retry_policy=RetryPolicy(max_attempts=4, max_elapsed_seconds=45.0),
 )
 
-try:
-    await call_vendor()
-except ProviderRateLimitError:
-    await lease.complete(
-        CompletionFeedback(
-            status=CompletionStatus.RATE_LIMITED,
-        )
-    )
-    raise
-else:
-    await lease.complete()
+request = RateLimitedRequest(
+    provider_name="openai",
+    operation_name="chat_completion",
+    model="gpt-5-mini",
+    limits=ModelLimits(rpm=600, tpm=120_000),
+    estimated_tokens=1_200,
+)
+
+result = await executor.execute(
+    client,
+    call_provider,
+    request=request,
+)
 ```
 
-## Busy Rejection
+Retry semantics:
 
-The default busy threshold is 30 minutes. If the computed ETA is longer than that, `acquire()` raises `ModelBusyError` immediately.
+- limiter pressure such as `ModelBusyError`, acquire timeouts, and provider `429` errors are retried at the front of the queue
+- other retryable failures use the standard queue order
+- once the retry budget is exhausted, the wrapper raises a sanitized `RetryExhaustedError`
+- streaming retries only happen before the first chunk is emitted
+
+Observability surface:
+
+- `PrometheusRetryMetrics` exposes counters, histograms, and inflight gauges for jobs, attempts, waits, and retry delays
+- `LokiJsonFormatter` produces structured JSON logs that work well with Loki or Alloy ingestion
+- `TempoSpanRecorder` emits OpenTelemetry spans when `opentelemetry-api` is installed
+
+Streaming example:
 
 ```python
+from essential_rate_limiter import ModelLimits
+from essential_rate_limiter_retry import RateLimitedRequest, RateLimitedRetryExecutor
+
+executor = RateLimitedRetryExecutor(limiter)
+request = RateLimitedRequest(
+    provider_name="openai",
+    operation_name="stream_chat_completion",
+    model="gpt-5-mini",
+    limits=ModelLimits(rpm=600, tpm=120_000),
+    estimated_tokens=1_200,
+)
+
+stream = await executor.execute_stream(
+    client,
+    stream_provider,
+    request=request,
+)
+
+async for chunk in stream:
+    print(chunk)
+```
+
+If the provider fails before the first chunk, the wrapper can retry. If it fails after output has already started, the wrapper raises `StreamInterruptedError` instead of replaying a partially visible response.
+
+`execute_stream()` starts wrapper job accounting when you create the stream object, so it is intended to be consumed immediately or handed off to a background task that will drive it to completion. Retry time budgeting begins when iteration actually starts.
+
+## Reject Long Queues Early
+
+You can set a per-call or global queue wait threshold. If the script estimates that the job would start more than 5 minutes from now, it raises `ModelBusyError` immediately instead of leaving the job queued.
+
+Timing inputs are validated before any Redis call is made: `busy_threshold_seconds`
+must be finite and greater than zero, and `timeout` for `acquire()` must be finite
+and greater than or equal to zero.
+
+```python
+from essential_rate_limiter import DistributedRateLimiter, ModelBusyError, ModelLimits
+
+limiter = DistributedRateLimiter.redis_from_url("redis://localhost:6379/0")
+limits = ModelLimits(rpm=600, tpm=120_000)
+
 try:
     await limiter.acquire(
         model="gpt-5-mini",
         limits=limits,
         estimated_tokens=900,
+        busy_threshold_seconds=300,
     )
 except ModelBusyError as exc:
-    print(exc.eta_seconds)
+    print(f"rejected because ETA is {exc.eta_seconds:.1f}s")
 ```
 
-`estimate()` is a dry run. It computes queue position and ETA without consuming request, token, or day budget. In adaptive mode it uses the learned request pace plus the learned virtual concurrency gate.
+## Adaptive Mode
 
-If you want a reusable monitoring tool for a Celery worker or async periodic task, import `poll_model_queue_stats()` from the library. It polls queue depth, running count, ETA, next-free clocks, and optional warning thresholds per model.
+If you do not know the real quotas yet, construct `ModelLimits()` with no `rpm`, `tpm`, or `rpd`. The limiter will fall back to adaptive control for that model.
+
+```python
+from essential_rate_limiter import CompletionFeedback, DistributedRateLimiter, ModelLimits
+
+limiter = DistributedRateLimiter.redis_from_url("redis://localhost:6379/0")
+adaptive_limits = ModelLimits()
+
+async with limiter.slot(
+    model="openai/gpt-5-mini",
+    limits=adaptive_limits,
+    estimated_tokens=1_200,
+) as lease:
+    response = await call_vendor()
+    await lease.complete(
+        CompletionFeedback(output_tokens=response.output_tokens)
+    )
+```
+
+Adaptive mode assumes the caller will report real completion feedback when possible.
+For best results, call `lease.complete()` with actual `total_tokens` and let the
+lease infer `elapsed_seconds`, or provide both explicitly. When `total_tokens`
+is not available, adaptive mode falls back to the reserved `estimated_tokens`
+for service-time learning so the scheduler stays dimensionally consistent with
+how admission priced the job. `output_tokens` is still useful optional feedback,
+but it is no longer the primary signal for throughput learning.
+
+## Estimate Before Enqueueing
+
+`estimate()` gives you queue depth and ETA without consuming capacity.
+
+```python
+estimate = await limiter.estimate(
+    model="gpt-5-mini",
+    limits=limits,
+    estimated_tokens=900,
+)
+
+print(estimate.queue_position)
+print(estimate.eta_seconds)
+print(estimate.priority_depth, estimate.standard_depth)
+```
+
+## Monitor Model Queues
+
+Use `poll_model_queue_stats()` to watch queue health for one or more models.
+
+Monitoring stats are optimized for polling: queue depths and next-free clocks come from Redis snapshots, and the reported ETA is an approximate UI-facing value. Exact queue admission and busy rejection still happen in the Lua acquire path.
+
+Use `estimate()` when you need the exact dry-run admission result for one request. Use `stats()` or `collect_model_queue_stats()` when you need a cheaper snapshot-based monitoring read for dashboards, polling loops, or operator views.
+
+`cleanup_model()` is a maintenance operation. It now returns the post-cleanup snapshot produced by the same Redis-side cleanup pass, so the reported queue depths and next-free clocks are consistent with that cleanup run rather than a later follow-up read.
+
+For lease-resolution helpers, the policy is intentionally conservative:
+
+- `release()` and `complete()` still return `False` for genuinely missing jobs
+- `heartbeat()` still returns `False` when the target job is genuinely missing
+- if you provide a model and the library cannot safely verify a mismatch, or Redis lookup fails during model resolution, the library raises `JobResolutionError` instead of silently degrading
 
 ```python
 from essential_rate_limiter import (
     DistributedRateLimiter,
+    JobResolutionError,
     ModelLimits,
     ModelQueueMonitorRequest,
     poll_model_queue_stats,
@@ -209,12 +260,7 @@ requests = [
         estimated_tokens=900,
         warning_queue_length=20,
         warning_eta_seconds=60.0,
-    ),
-    ModelQueueMonitorRequest(
-        model="gpt-5-nano",
-        limits=ModelLimits(rpm=1_200, tpm=300_000),
-        estimated_tokens=300,
-    ),
+    )
 ]
 
 async for stats_by_model in poll_model_queue_stats(
@@ -222,41 +268,67 @@ async for stats_by_model in poll_model_queue_stats(
     requests,
     interval_seconds=2.0,
 ):
-    for model, stats in stats_by_model.items():
-        print(model, stats.queue_length, stats.running_count, stats.eta_seconds)
-        for warning in stats.warnings:
-            print("warning:", warning.message)
+    stats = stats_by_model["gpt-5-mini"]
+    print(stats.queue_length, stats.running_count, stats.eta_seconds)
+
+estimate, snapshot = await limiter.stats(
+    model="gpt-5-mini",
+    limits=ModelLimits(rpm=600, tpm=120_000),
+    estimated_tokens=900,
+)
+
+print(estimate.eta_seconds, snapshot.running_count)
+
+cleanup_snapshot = await limiter.cleanup_model(
+    model="gpt-5-mini",
+    limits=ModelLimits(rpm=600, tpm=120_000),
+)
+
+print(cleanup_snapshot.priority_depth, cleanup_snapshot.running_count)
+
+try:
+    await limiter.release("job-id", model="gpt-5-mini")
+except JobResolutionError:
+    print("job resolution became ambiguous during release")
 ```
 
-## Self-Healing
+## Public Surface
 
-This project avoids the usual dead-queue failure mode in two ways:
+Top-level imports include:
 
-- queued callers must renew a short queue lease while they wait
-- every acquire/release/cleanup operation reaps expired queue heads and stale running entries
+- `DistributedRateLimiter`
+- `ModelLimits`
+- `RedisLimiterSettings`
+- `ModelBusyError`
+- `CompletionFeedback`
+- `CompletionStatus`
+- `collect_model_queue_stats()`
+- `poll_model_queue_stats()`
 
-There is also a manual cleanup method:
+The retry package exports:
 
-```python
-await limiter.cleanup_model(model="gpt-5-mini", limits=limits)
-```
+- `RateLimitedRetryExecutor`
+- `RateLimitedRequest`
+- `RetryPolicy`
+- `RetryExhaustedError`
+- `UserVisibleError`
+- `PrometheusRetryMetrics`
+- `LokiJsonFormatter`
+- `TempoSpanRecorder`
 
-If a running lease expires or is reaped before the caller releases it, `lease.release()` raises `LeaseLostError` so the caller can fail closed instead of silently assuming the reservation still existed.
+## Notes
 
-When tuning `idle_ttl_seconds`, keep it greater than the limiter max poll interval, queued lease, heartbeat interval, and running lease so shared model state cannot expire before the active lease window does.
+- The package name is `essential-rate-limiter`, but the import name is `essential_rate_limiter`.
+- Redis is the distributed coordination backend.
+- The default busy threshold is 30 minutes, configurable through `RedisLimiterSettings`.
+- The retry wrapper lives in the separate import package `essential_rate_limiter_retry`.
 
-## Deployment Notes
+## Cookbook
 
-This implementation is intended for a single Redis primary or a Sentinel-managed primary. Redis Cluster is not supported by the current key layout.
+The live probe script is in `cookbook/live_poem_burst_probe.py`.
 
-Run the limiter on a Redis instance with enough headroom for this namespace and a `maxmemory-policy` that does not evict coordination keys, such as `noeviction`.
-
-If Redis loses the scheduler state hash while queued or running entries still exist, the limiter now fails closed by raising `CoordinationStateLostError` from `acquire()`, `estimate()`, and `snapshot()` instead of rebuilding the clocks from zero.
-
-## Development
+It requires the `cookbook` extra because it uses `httpx` for direct provider HTTP calls:
 
 ```bash
-cd essential_rate_limiter
-python -m pip install -e .[dev]
-pytest
+python -m pip install .[cookbook]
 ```

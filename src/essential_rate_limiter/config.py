@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from numbers import Integral
 
 
 def _validate_optional_rate(name: str, value: float | None) -> None:
@@ -11,6 +12,18 @@ def _validate_optional_rate(name: str, value: float | None) -> None:
         raise ValueError(f"{name} must be finite")
     if value <= 0:
         raise ValueError(f"{name} must be > 0")
+
+
+def _validate_optional_positive_int(name: str, value: int | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise TypeError(f"{name} must be an integer")
+
+    normalized = int(value)
+    if normalized <= 0:
+        raise ValueError(f"{name} must be > 0")
+    return normalized
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,8 +36,9 @@ class ModelLimits:
     def __post_init__(self) -> None:
         _validate_optional_rate("rpm", self.rpm)
         _validate_optional_rate("tpm", self.tpm)
-        if self.rpd is not None and self.rpd <= 0:
-            raise ValueError("rpd must be > 0")
+        normalized_rpd = _validate_optional_positive_int("rpd", self.rpd)
+        if normalized_rpd != self.rpd:
+            object.__setattr__(self, "rpd", normalized_rpd)
         if not math.isfinite(self.idle_ttl_seconds):
             raise ValueError("idle_ttl_seconds must be finite")
         if self.idle_ttl_seconds <= 0:
@@ -40,7 +54,7 @@ class ModelLimits:
             return "adaptive:v1"
         return "|".join(
             [
-                "fixed",
+                "fixed:v2",
                 "" if self.rpm is None else format(self.rpm, ".17g"),
                 "" if self.tpm is None else format(self.tpm, ".17g"),
                 "" if self.rpd is None else str(self.rpd),

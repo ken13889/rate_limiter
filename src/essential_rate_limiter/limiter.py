@@ -3,9 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 from .config import ModelLimits, RedisLimiterSettings
 from .redis_backend import RedisBackend, RedisLease
@@ -29,15 +29,21 @@ def _finalize_in_background(
     context: str,
     feedback: CompletionFeedback | None = None,
 ) -> None:
-    finalize_method = getattr(lease, "cleanup_complete", None)
-    if finalize_method is None or feedback is None:
-        finalize_method = getattr(lease, "cleanup_release", lease.release)
-        coroutine = finalize_method()
-        task_name = f"essential-rate-limiter-release-{lease.job_id}"
-    else:
-        coroutine = finalize_method(feedback)
+    cleanup_complete = getattr(lease, "cleanup_complete", None)
+    if cleanup_complete is not None and feedback is not None:
+        coroutine = cast(
+            Callable[[CompletionFeedback], Coroutine[Any, Any, bool]],
+            cleanup_complete,
+        )(feedback)
         task_name = f"essential-rate-limiter-complete-{lease.job_id}"
-    task = asyncio.create_task(
+    else:
+        cleanup_release = getattr(lease, "cleanup_release", None)
+        if cleanup_release is not None:
+            coroutine = cast(Callable[[], Coroutine[Any, Any, bool]], cleanup_release)()
+        else:
+            coroutine = lease.release()
+        task_name = f"essential-rate-limiter-release-{lease.job_id}"
+    task: asyncio.Task[bool] = asyncio.create_task(
         coroutine,
         name=task_name,
     )
@@ -67,8 +73,29 @@ async def _complete_or_release(
 ) -> bool:
     complete_method = getattr(lease, "complete", None)
     if complete_method is not None:
-        return await complete_method(feedback)
+        return await cast(
+            Callable[[CompletionFeedback | None], Awaitable[bool]],
+            complete_method,
+        )(feedback)
     return await lease.release()
+
+
+async def _cleanup_after_success(
+    lease: RedisLease,
+    feedback: CompletionFeedback | None = None,
+) -> bool:
+    cleanup_complete = getattr(lease, "cleanup_complete", None)
+    if cleanup_complete is not None:
+        return await cast(
+            Callable[[CompletionFeedback | None], Awaitable[bool]],
+            cleanup_complete,
+        )(feedback)
+
+    cleanup_release = getattr(lease, "cleanup_release", None)
+    if cleanup_release is not None:
+        return await cast(Callable[[], Awaitable[bool]], cleanup_release)()
+
+    return await _complete_or_release(lease, feedback)
 
 
 @dataclass(slots=True)
@@ -100,7 +127,7 @@ class _Slot:
         if self.lease is None:
             return None
         if exc_type is None:
-            await _complete_or_release(self.lease)
+            await _cleanup_after_success(self.lease)
             return None
         _finalize_in_background(
             self.lease,
@@ -133,6 +160,7 @@ class DistributedRateLimiter:
         limits: ModelLimits,
         estimated_tokens: int,
         priority: bool = False,
+        retry_to_front: bool = False,
         busy_threshold_seconds: float | None = None,
         timeout: float | None = None,
         job_id: str | None = None,
@@ -142,6 +170,7 @@ class DistributedRateLimiter:
             limits=limits,
             estimated_tokens=estimated_tokens,
             priority=priority,
+            retry_to_front=retry_to_front,
             busy_threshold_seconds=busy_threshold_seconds,
             timeout=timeout,
             job_id=job_id,
@@ -199,7 +228,7 @@ class DistributedRateLimiter:
                 feedback=CompletionFeedback(status=CompletionStatus.ERROR),
             )
             raise
-        await _complete_or_release(lease)
+        await _cleanup_after_success(lease)
         return result
 
     async def release(self, job_id: str, *, model: str | None = None) -> bool:
@@ -236,6 +265,37 @@ class DistributedRateLimiter:
             priority=priority,
             busy_threshold_seconds=busy_threshold_seconds,
         )
+
+    async def stats(
+        self,
+        *,
+        model: str,
+        limits: ModelLimits,
+        estimated_tokens: int,
+        priority: bool = False,
+        busy_threshold_seconds: float | None = None,
+    ) -> tuple[QueueEstimate, ModelSnapshot]:
+        stats_method = getattr(self._backend, "stats", None)
+        if stats_method is not None:
+            return await cast(
+                Callable[..., Awaitable[tuple[QueueEstimate, ModelSnapshot]]],
+                stats_method,
+            )(
+                model=model,
+                limits=limits,
+                estimated_tokens=estimated_tokens,
+                priority=priority,
+                busy_threshold_seconds=busy_threshold_seconds,
+            )
+        estimate_task = self.estimate(
+            model=model,
+            limits=limits,
+            estimated_tokens=estimated_tokens,
+            priority=priority,
+            busy_threshold_seconds=busy_threshold_seconds,
+        )
+        snapshot_task = self.snapshot(model=model)
+        return await asyncio.gather(estimate_task, snapshot_task)
 
     async def _poll_queue_estimate(
         self,

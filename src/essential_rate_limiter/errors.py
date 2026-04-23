@@ -64,3 +64,31 @@ class LeaseNotFoundError(RateLimiterError):
     def __init__(self, *, job_id: str) -> None:
         super().__init__(f"job_id={job_id!r} was not found")
         self.job_id = job_id
+
+
+class JobResolutionError(RateLimiterError):
+    def __init__(
+        self,
+        *,
+        job_id: str,
+        operation: str,
+        provided_model: str | None = None,
+        resolved_model: str | None = None,
+    ) -> None:
+        if provided_model is not None and resolved_model is not None:
+            message = (
+                f"could not verify {operation} for job_id={job_id!r} after model mismatch "
+                f"between provided model={provided_model!r} and resolved model={resolved_model!r}"
+            )
+        elif provided_model is not None:
+            message = (
+                f"could not resolve job_id={job_id!r} safely for {operation} after "
+                f"provided model={provided_model!r} returned missing"
+            )
+        else:
+            message = f"could not resolve model for {operation} on job_id={job_id!r}"
+        super().__init__(message)
+        self.job_id = job_id
+        self.operation = operation
+        self.provided_model = provided_model
+        self.resolved_model = resolved_model

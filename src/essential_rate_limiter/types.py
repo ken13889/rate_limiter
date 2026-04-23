@@ -31,11 +31,20 @@ class LeaseInfo:
 class CompletionFeedback:
     status: CompletionStatus = CompletionStatus.SUCCESS
     output_tokens: int | None = None
+    total_tokens: int | None = None
     elapsed_seconds: float | None = None
 
     def __post_init__(self) -> None:
         if self.output_tokens is not None and self.output_tokens < 0:
             raise ValueError("output_tokens must be >= 0")
+        if self.total_tokens is not None and self.total_tokens < 0:
+            raise ValueError("total_tokens must be >= 0")
+        if (
+            self.output_tokens is not None
+            and self.total_tokens is not None
+            and self.output_tokens > self.total_tokens
+        ):
+            raise ValueError("output_tokens must be <= total_tokens")
         if self.elapsed_seconds is not None:
             if not math.isfinite(self.elapsed_seconds):
                 raise ValueError("elapsed_seconds must be finite")

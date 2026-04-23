@@ -30,10 +30,19 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+  "httpx>=0.27",
   "mypy>=1.11",
+  "prometheus-client>=0.20",
   "pytest>=8.3",
   "pytest-asyncio>=0.24",
   "ruff>=0.6",
+]
+cookbook = [
+  "httpx>=0.27",
+]
+observability = [
+  "opentelemetry-api>=1.27",
+  "prometheus-client>=0.20",
 ]
 
 [project.urls]
@@ -45,10 +54,11 @@ include = [
   "/LICENSE",
   "/README.md",
   "/src/essential_rate_limiter",
+  "/src/essential_rate_limiter_retry",
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/essential_rate_limiter"]
+packages = ["src/essential_rate_limiter", "src/essential_rate_limiter_retry"]
 
 [tool.pytest.ini_options]
 addopts = "-q"
@@ -69,4 +79,4 @@ select = ["E", "F", "I", "UP", "B", "ASYNC", "RUF"]
 python_version = "3.10"
 strict = true
 mypy_path = "src"
-packages = ["essential_rate_limiter"]
+packages = ["essential_rate_limiter", "essential_rate_limiter_retry"]

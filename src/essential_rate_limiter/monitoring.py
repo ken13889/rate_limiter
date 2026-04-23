@@ -88,9 +88,9 @@ async def collect_model_queue_stats(
 ) -> dict[str, ModelQueueStats]:
     _validate_monitor_requests(requests)
 
-    estimates_task = asyncio.gather(
+    stats_task = asyncio.gather(
         *(
-            limiter.estimate(
+            limiter.stats(
                 model=request.model,
                 limits=request.limits,
                 estimated_tokens=request.estimated_tokens,
@@ -100,13 +100,10 @@ async def collect_model_queue_stats(
             for request in requests
         )
     )
-    snapshots_task = asyncio.gather(
-        *(limiter.snapshot(model=request.model) for request in requests)
-    )
-    estimates, snapshots = await asyncio.gather(estimates_task, snapshots_task)
+    stats = await stats_task
 
     results: dict[str, ModelQueueStats] = {}
-    for request, estimate, snapshot in zip(requests, estimates, snapshots, strict=True):
+    for request, (estimate, snapshot) in zip(requests, stats, strict=True):
         queue_length = estimate.priority_depth + estimate.standard_depth
         warnings = _warnings_for_stats(
             request,
