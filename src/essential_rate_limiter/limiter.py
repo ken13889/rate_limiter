@@ -4,7 +4,7 @@ import asyncio
 import logging
 import math
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, TypeVar, cast
 
 from .config import ModelLimits, RedisLimiterSettings
@@ -150,7 +150,12 @@ class DistributedRateLimiter:
         namespace: str = "essential-rate-limiter:v1",
         **kwargs: Any,
     ) -> DistributedRateLimiter:
-        effective_settings = settings or RedisLimiterSettings(namespace=namespace)
+        if settings is None:
+            effective_settings = RedisLimiterSettings(namespace=namespace)
+        elif namespace != "essential-rate-limiter:v1" and settings.namespace != namespace:
+            effective_settings = replace(settings, namespace=namespace)
+        else:
+            effective_settings = settings
         return cls(RedisBackend.from_url(url, settings=effective_settings, **kwargs))
 
     async def acquire(

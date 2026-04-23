@@ -332,3 +332,14 @@ It requires the `cookbook` extra because it uses `httpx` for direct provider HTT
 ```bash
 python -m pip install .[cookbook]
 ```
+
+For a bounded local Redis queue-scale benchmark, there is also an opt-in pytest probe that seeds a queue instead of waiting for all queued work to drain:
+
+```bash
+$env:RUN_QUEUE_SCALE_BENCHMARK = "1"
+$env:QUEUE_SCALE_BENCHMARK_SIZE = "1000"
+$env:QUEUE_SCALE_BENCHMARK_TIMEOUT_SECONDS = "55"
+pytest -q tests/test_queue_scale_benchmark.py
+```
+
+It measures the fixed-limit and adaptive hot paths at the requested queue depth and exits within the configured timeout budget.

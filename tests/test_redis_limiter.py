@@ -53,6 +53,21 @@ def test_normalize_redis_url_leaves_non_windows_urls_unchanged() -> None:
         redis_backend_module.os.name = original_name
 
 
+@pytest.mark.asyncio
+async def test_redis_from_url_explicit_namespace_overrides_settings_namespace() -> None:
+    limiter = DistributedRateLimiter.redis_from_url(
+        "redis://localhost:6379/15",
+        settings=RedisLimiterSettings(namespace="settings-namespace", busy_threshold_seconds=12.0),
+        namespace="explicit-namespace",
+    )
+
+    try:
+        assert limiter._backend.settings.namespace == "explicit-namespace"
+        assert limiter._backend.settings.busy_threshold_seconds == pytest.approx(12.0)
+    finally:
+        await limiter.aclose()
+
+
 @pytest.mark.parametrize(
     ("rpd", "expected_exception", "message"),
     [

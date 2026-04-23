@@ -144,6 +144,30 @@ class _LostLeaseBackendStub:
 
 
 @dataclass(slots=True)
+class _ExpiredHeartbeatBackendStub:
+    heartbeat_calls: int = 0
+    release_calls: int = 0
+    settings: RedisLimiterSettings = field(
+        default_factory=lambda: RedisLimiterSettings(
+            queued_lease_seconds=0.2,
+            running_lease_seconds=0.16,
+            heartbeat_interval_seconds=0.05,
+            max_poll_seconds=0.05,
+        )
+    )
+
+    async def heartbeat(self, job_id: str, *, model: str | None = None) -> bool:
+        del job_id, model
+        self.heartbeat_calls += 1
+        raise RuntimeError("redis unavailable")
+
+    async def release(self, job_id: str, *, model: str | None = None) -> bool:
+        del job_id, model
+        self.release_calls += 1
+        return True
+
+
+@dataclass(slots=True)
 class _PollingBackendStub:
     estimates_by_model: dict[str, list[QueueEstimate]]
     settings: RedisLimiterSettings = field(default_factory=RedisLimiterSettings)
@@ -759,6 +783,24 @@ async def test_release_raises_when_lease_is_lost() -> None:
             break
         await asyncio.sleep(0.02)
 
+    assert lease.lost is True
+    with pytest.raises(LeaseLostError, match="was lost before release"):
+        await lease.release()
+    assert backend.release_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_release_raises_when_heartbeat_failures_outlast_running_lease() -> None:
+    backend = _ExpiredHeartbeatBackendStub()
+    lease = _lease_for_backend(backend)
+
+    lease.start_heartbeat()
+    for _ in range(20):
+        if lease.lost:
+            break
+        await asyncio.sleep(0.03)
+
+    assert backend.heartbeat_calls >= 2
     assert lease.lost is True
     with pytest.raises(LeaseLostError, match="was lost before release"):
         await lease.release()

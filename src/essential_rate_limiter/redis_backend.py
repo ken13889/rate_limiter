@@ -2678,6 +2678,13 @@ class RedisLease:
             min(interval_seconds * 2, remaining_lease_seconds / 2),
         )
 
+    def _heartbeat_lease_expired(self) -> bool:
+        last_success = self._last_heartbeat_success_monotonic
+        if last_success is None:
+            return False
+        elapsed_since_success = max(0.0, time.monotonic() - last_success)
+        return elapsed_since_success >= self.backend.settings.running_lease_seconds
+
     async def _heartbeat_loop(self) -> None:
         try:
             consecutive_failures = 0
@@ -2709,6 +2716,14 @@ class RedisLease:
                     if self._stop_heartbeat.is_set() or self._released:
                         return
                     consecutive_failures += 1
+                    if self._heartbeat_lease_expired():
+                        self._lost = True
+                        LOGGER.warning(
+                            "lost running lease after heartbeat failures",
+                            extra={"job_id": self.info.job_id},
+                            exc_info=True,
+                        )
+                        return
                     LOGGER.warning(
                         "heartbeat failed",
                         extra={"job_id": self.info.job_id},
