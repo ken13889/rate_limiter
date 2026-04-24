@@ -27,6 +27,58 @@ async def _redis_now_ms(redis_client: object) -> int:
     return (int(seconds) * 1000) + int(microseconds // 1000)
 
 
+async def _seed_fixed_rpd_backlog(
+    limiter: DistributedRateLimiter,
+    redis_client: object,
+    *,
+    model: str,
+    limits: ModelLimits,
+    queued_jobs: int,
+    reset_delay_ms: int = 150,
+) -> None:
+    namespace = limiter._backend.settings.namespace
+    state_key, _, standard_key, queued_lease_key, _ = limiter._backend._keys(model)
+    now_ms = await _redis_now_ms(redis_client)
+    reset_at_ms = now_ms + reset_delay_ms
+
+    await redis_client.hset(
+        state_key,
+        mapping={
+            "model": model,
+            "mode": "fixed",
+            "config_signature": limits.config_signature,
+            "idle_ttl_ms": 120_000,
+            "rpd": limits.rpd,
+            "request_next_free_ms": 0,
+            "token_next_free_ms": 0,
+            "day_bucket": 1,
+            "day_count": limits.rpd,
+            "day_reset_at_ms": reset_at_ms,
+            "day_next_free_ms": reset_at_ms,
+            "queue_seq": queued_jobs,
+            "retry_queue_seq": 0,
+        },
+    )
+
+    for index in range(1, queued_jobs + 1):
+        job_id = f"ahead-{index}"
+        job_key = f"{namespace}:job:{job_id}"
+        await redis_client.hset(
+            job_key,
+            mapping={
+                "model": model,
+                "estimated_tokens": 1,
+                "priority": "0",
+                "submitted_at_ms": now_ms - 1_000,
+                "state": "queued",
+                "seq": index,
+            },
+        )
+        await redis_client.zadd(standard_key, {job_id: index})
+        await redis_client.zadd(queued_lease_key, {job_id: now_ms + 10_000})
+        await redis_client.pexpire(job_key, 120_000)
+
+
 def test_normalize_redis_url_rewrites_windows_localhost() -> None:
     original_name = redis_backend_module.os.name
     redis_backend_module.os.name = "nt"
@@ -244,6 +296,73 @@ async def test_rpd_queue_waits_for_next_reset_when_eta_is_within_threshold(
         assert lease.waited_seconds >= 0.1
     finally:
         await lease.release()
+
+
+@pytest.mark.asyncio
+async def test_rpd_only_backlog_spans_multiple_days_for_estimate_and_busy_rejection(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+) -> None:
+    limiter_one, limiter_two, _, redis_client = redis_limiters
+    limits = ModelLimits(rpd=1, idle_ttl_seconds=120.0)
+    model = "gpt-5-rpd-multiday-backlog"
+
+    await _seed_fixed_rpd_backlog(
+        limiter_one,
+        redis_client,
+        model=model,
+        limits=limits,
+        queued_jobs=2,
+    )
+
+    estimate = await limiter_two.estimate(
+        model=model,
+        limits=limits,
+        estimated_tokens=1,
+        busy_threshold_seconds=300_000.0,
+    )
+
+    assert estimate.queue_position == 3
+    assert estimate.eta_seconds > 172_799.0
+
+    with pytest.raises(ModelBusyError) as exc_info:
+        await limiter_two.acquire(
+            model=model,
+            limits=limits,
+            estimated_tokens=1,
+            busy_threshold_seconds=1.0,
+            job_id="rpd-multiday-caller",
+        )
+
+    assert exc_info.value.queue_position == 3
+    assert exc_info.value.eta_seconds > 1.0
+
+
+@pytest.mark.asyncio
+async def test_stats_accounts_for_multi_day_rpd_only_backlog(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+) -> None:
+    limiter_one, _, _, redis_client = redis_limiters
+    limits = ModelLimits(rpd=1, idle_ttl_seconds=120.0)
+    model = "gpt-5-rpd-multiday-stats"
+
+    await _seed_fixed_rpd_backlog(
+        limiter_one,
+        redis_client,
+        model=model,
+        limits=limits,
+        queued_jobs=2,
+    )
+
+    estimate, snapshot = await limiter_one.stats(
+        model=model,
+        limits=limits,
+        estimated_tokens=1,
+        busy_threshold_seconds=300_000.0,
+    )
+
+    assert snapshot.standard_depth == 2
+    assert estimate.queue_position == 3
+    assert estimate.eta_seconds > 172_799.0
 
 
 @pytest.mark.asyncio
@@ -926,7 +1045,7 @@ async def test_stats_uses_single_snapshot_payload_without_follow_up_state_read(
             30.0,
             25.0,
             256.0,
-            256.0,
+            1_086_400,
         ]
 
     async def _unexpected_hgetall(*args: object, **kwargs: object) -> dict[str, object]:
@@ -937,7 +1056,6 @@ async def test_stats_uses_single_snapshot_payload_without_follow_up_state_read(
             "adaptive_rpm": "2",
             "adaptive_avg_ms_per_token": "1000",
             "adaptive_avg_service_tokens": "1000",
-            "adaptive_avg_output_tokens": "1000",
         }
 
     monkeypatch.setattr(backend, "_snapshot_script", _mutating_snapshot_script)
@@ -1824,15 +1942,11 @@ async def test_adaptive_success_feedback_updates_service_profile_and_reduces_rpm
     learned_service_tokens = float(
         await redis_client.hget(state_key, "adaptive_avg_service_tokens")
     )
-    learned_output_tokens = float(
-        await redis_client.hget(state_key, "adaptive_avg_output_tokens")
-    )
 
     assert slowed_rpm < initial_rpm
     assert learned_ms_per_token > 25.0
     assert learned_ms_per_token < 100.0
     assert 150.0 < learned_service_tokens < 256.0
-    assert 10.0 < learned_output_tokens < 256.0
 
 
 @pytest.mark.asyncio
@@ -1867,6 +1981,45 @@ async def test_adaptive_success_without_token_counts_uses_estimated_tokens_for_l
     assert after_rpm > before_rpm
     assert after_ms_per_token < before_ms_per_token
     assert after_service_tokens < before_service_tokens
+
+
+@pytest.mark.asyncio
+async def test_adaptive_mode_starts_conservatively_and_learns_subsecond_service_time(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+) -> None:
+    limiter_one, _, _, redis_client = redis_limiters
+    limits = ModelLimits()
+    model = "gpt-5-adaptive-subsecond"
+    state_key = limiter_one._backend._keys(model)[0]
+
+    for attempt in range(10):
+        lease = await limiter_one.acquire(
+            model=model,
+            limits=limits,
+            estimated_tokens=10,
+            job_id=f"adaptive-subsecond-{attempt + 1}",
+        )
+        if attempt == 0:
+            initial_rpm = float(await redis_client.hget(state_key, "adaptive_rpm"))
+
+        await lease.complete(CompletionFeedback(total_tokens=10, elapsed_seconds=0.2))
+        await redis_client.hset(state_key, mapping={"request_next_free_ms": 0})
+
+    learned_rpm = float(await redis_client.hget(state_key, "adaptive_rpm"))
+    learned_ms_per_token = float(
+        await redis_client.hget(state_key, "adaptive_avg_ms_per_token")
+    )
+    learned_service_tokens = float(
+        await redis_client.hget(state_key, "adaptive_avg_service_tokens")
+    )
+    learned_job_duration_seconds = (
+        learned_ms_per_token * learned_service_tokens
+    ) / 1000.0
+
+    assert initial_rpm == pytest.approx(12.0)
+    assert learned_rpm > initial_rpm
+    assert learned_job_duration_seconds < 1.0
+    assert learned_job_duration_seconds >= 0.1
 
 
 @pytest.mark.asyncio

@@ -212,6 +212,12 @@ for service-time learning so the scheduler stays dimensionally consistent with
 how admission priced the job. `output_tokens` is still useful optional feedback,
 but it is no longer the primary signal for throughput learning.
 
+By default, adaptive mode now starts conservatively at about one request every
+5 seconds and then raises throughput as it learns from completions. The learned
+service-time model can drop below one second when the workload is genuinely
+faster, with a hard floor of 100ms to avoid unstable over-admission from noisy
+or near-zero samples.
+
 ## Estimate Before Enqueueing
 
 `estimate()` gives you queue depth and ETA without consuming capacity.

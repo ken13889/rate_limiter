@@ -39,13 +39,12 @@ else:  # pragma: no cover
 
 LOGGER = logging.getLogger("essential_rate_limiter")
 
-ADAPTIVE_INITIAL_RPM = 30.0
+ADAPTIVE_INITIAL_RPM = 12.0
 ADAPTIVE_MIN_RPM = 2.0
 ADAPTIVE_MAX_RPM = 600.0
 ADAPTIVE_DEFAULT_MS_PER_TOKEN = 25.0
 ADAPTIVE_DEFAULT_SERVICE_TOKENS = 256.0
-ADAPTIVE_DEFAULT_OUTPUT_TOKENS = ADAPTIVE_DEFAULT_SERVICE_TOKENS
-ADAPTIVE_MIN_SERVICE_SECONDS = 1.0
+ADAPTIVE_MIN_SERVICE_SECONDS = 0.1
 ADAPTIVE_EWMA_WEIGHT = 0.2
 ADAPTIVE_SUCCESS_GAIN = 1.03
 ADAPTIVE_RATE_LIMIT_FACTOR = 0.8
@@ -521,20 +520,27 @@ local function simulate_eta(ahead_ids, initial_day_bucket, initial_day_count, in
             )
             if request_interval > 0 then
                 request_at = start_ms + request_interval
+            else
+                request_at = start_ms
             end
             local ahead_token_cost = token_cost_ms(ahead_tokens)
             if ahead_token_cost > 0 then
                 token_at = start_ms + ahead_token_cost
+            else
+                token_at = start_ms
             end
             if rpd and rpd > 0 then
                 day_count = day_count + 1
             end
+            local preview_day_bucket = day_bucket
+            local preview_day_count = day_count
+            local preview_day_reset_at_ms = day_reset_at_ms
             local next_start_ms = math.max(request_at, token_at, now_ms)
-            next_start_ms, day_bucket, day_count, day_reset_at_ms = apply_day_limit(
+            next_start_ms, preview_day_bucket, preview_day_count, preview_day_reset_at_ms = apply_day_limit(
                 next_start_ms,
-                day_bucket,
-                day_count,
-                day_reset_at_ms
+                preview_day_bucket,
+                preview_day_count,
+                preview_day_reset_at_ms
             )
             if next_start_ms - now_ms > busy_threshold_ms then
                 break
@@ -914,20 +920,27 @@ local function simulate_eta(ahead_ids, ignore_state_clocks, initial_day_bucket, 
         )
         if request_interval > 0 then
             request_at = start_ms + request_interval
+        else
+            request_at = start_ms
         end
         local ahead_token_cost = token_cost_ms(ahead_tokens)
         if ahead_token_cost > 0 then
             token_at = start_ms + ahead_token_cost
+        else
+            token_at = start_ms
         end
         if rpd and rpd > 0 then
             day_count = day_count + 1
         end
+        local preview_day_bucket = day_bucket
+        local preview_day_count = day_count
+        local preview_day_reset_at_ms = day_reset_at_ms
         local next_start_ms = math.max(request_at, token_at, now_ms)
-        next_start_ms, day_bucket, day_count, day_reset_at_ms = apply_day_limit(
+        next_start_ms, preview_day_bucket, preview_day_count, preview_day_reset_at_ms = apply_day_limit(
             next_start_ms,
-            day_bucket,
-            day_count,
-            day_reset_at_ms
+            preview_day_bucket,
+            preview_day_count,
+            preview_day_reset_at_ms
         )
         if next_start_ms - now_ms > busy_threshold_ms then
             break
@@ -1211,8 +1224,7 @@ local function init_state()
             "retry_queue_seq", 0,
             "adaptive_rpm", initial_rpm,
             "adaptive_avg_ms_per_token", default_ms_per_token,
-            "adaptive_avg_service_tokens", default_avg_service_tokens,
-            "adaptive_avg_output_tokens", default_avg_service_tokens
+            "adaptive_avg_service_tokens", default_avg_service_tokens
         )
     else
         if active_entries then
@@ -1228,17 +1240,7 @@ local function init_state()
             redis.call("HSET", state_key, "adaptive_avg_ms_per_token", default_ms_per_token)
         end
         if not redis.call("HGET", state_key, "adaptive_avg_service_tokens") then
-            local legacy_service_tokens = tonumber(
-                redis.call("HGET", state_key, "adaptive_avg_output_tokens")
-            )
-            if legacy_service_tokens and legacy_service_tokens > 0 then
-                redis.call("HSET", state_key, "adaptive_avg_service_tokens", legacy_service_tokens)
-            else
-                redis.call("HSET", state_key, "adaptive_avg_service_tokens", default_avg_service_tokens)
-            end
-        end
-        if not redis.call("HGET", state_key, "adaptive_avg_output_tokens") then
-            redis.call("HSET", state_key, "adaptive_avg_output_tokens", default_avg_service_tokens)
+            redis.call("HSET", state_key, "adaptive_avg_service_tokens", default_avg_service_tokens)
         end
         if not redis.call("HGET", state_key, "mode") then
             redis.call("HSET", state_key, "mode", "adaptive")
@@ -1357,9 +1359,6 @@ end
 
 local function average_service_tokens()
     local value = tonumber(redis.call("HGET", state_key, "adaptive_avg_service_tokens"))
-    if not value or value <= 0 then
-        value = tonumber(redis.call("HGET", state_key, "adaptive_avg_output_tokens"))
-    end
     if not value or value <= 0 then
         return default_avg_service_tokens
     end
@@ -1682,9 +1681,6 @@ local function average_service_tokens(ignore_state)
     end
     local value = tonumber(redis.call("HGET", state_key, "adaptive_avg_service_tokens"))
     if not value or value <= 0 then
-        value = tonumber(redis.call("HGET", state_key, "adaptive_avg_output_tokens"))
-    end
-    if not value or value <= 0 then
         return default_avg_service_tokens
     end
     return value
@@ -1947,7 +1943,6 @@ local function update_adaptive_state()
             observed_service_tokens = output_tokens
         end
         local has_service_feedback = observed_service_tokens and observed_service_tokens > 0
-        local has_output_feedback = output_tokens and output_tokens > 0
         local next_rpm = current_rpm
         if expected_duration_ms > 0 and elapsed_ms > (expected_duration_ms * slowdown_tolerance) then
             local penalty = expected_duration_ms / elapsed_ms
@@ -1958,10 +1953,7 @@ local function update_adaptive_state()
         end
 
         if has_service_feedback then
-            local current_avg_service_tokens = tonumber(redis.call("HGET", state_key, "adaptive_avg_service_tokens"))
-            if not current_avg_service_tokens or current_avg_service_tokens <= 0 then
-                current_avg_service_tokens = tonumber(redis.call("HGET", state_key, "adaptive_avg_output_tokens")) or observed_service_tokens
-            end
+            local current_avg_service_tokens = tonumber(redis.call("HGET", state_key, "adaptive_avg_service_tokens")) or observed_service_tokens
             local next_avg_service_tokens = (current_avg_service_tokens * (1 - ewma_weight)) + (observed_service_tokens * ewma_weight)
 
             local next_avg_ms_per_token = nil
@@ -1974,32 +1966,7 @@ local function update_adaptive_state()
                 next_avg_ms_per_token = (current_avg_ms_per_token * (1 - ewma_weight)) + (observed_ms_per_token * ewma_weight)
             end
 
-            if has_output_feedback then
-                local current_avg_output_tokens = tonumber(redis.call("HGET", state_key, "adaptive_avg_output_tokens")) or output_tokens
-                if current_avg_output_tokens <= 0 then
-                    current_avg_output_tokens = output_tokens
-                end
-                local next_avg_output_tokens = (current_avg_output_tokens * (1 - ewma_weight)) + (output_tokens * ewma_weight)
-
-                if next_avg_ms_per_token then
-                    redis.call(
-                        "HSET",
-                        state_key,
-                        "adaptive_avg_ms_per_token", next_avg_ms_per_token,
-                        "adaptive_avg_service_tokens", next_avg_service_tokens,
-                        "adaptive_avg_output_tokens", next_avg_output_tokens,
-                        "adaptive_rpm", next_rpm
-                    )
-                else
-                    redis.call(
-                        "HSET",
-                        state_key,
-                        "adaptive_avg_service_tokens", next_avg_service_tokens,
-                        "adaptive_avg_output_tokens", next_avg_output_tokens,
-                        "adaptive_rpm", next_rpm
-                    )
-                end
-            elseif next_avg_ms_per_token then
+            if next_avg_ms_per_token then
                 redis.call(
                     "HSET",
                     state_key,
@@ -2493,8 +2460,7 @@ local state_values = redis.call(
     "day_reset_at_ms",
     "adaptive_rpm",
     "adaptive_avg_ms_per_token",
-    "adaptive_avg_service_tokens",
-    "adaptive_avg_output_tokens"
+    "adaptive_avg_service_tokens"
 )
 local state_exists = redis.call("EXISTS", state_key)
 if state_exists == 0 and (priority_depth > 0 or standard_depth > 0 or running_count > 0) then
@@ -2554,7 +2520,7 @@ return {
     state_values[9] or "",
     state_values[10] or "",
     state_values[11] or "",
-    state_values[12] or ""
+    state_values[8] or ""
 }
 """
 
@@ -3457,6 +3423,13 @@ class RedisBackend:
         )
 
     def _state_from_snapshot_payload(self, payload: list[Any]) -> dict[str, Any]:
+        now_ms = float(_decode_int(payload[1], context="snapshot state now_ms"))
+        day_reset_at_ms = None
+        if len(payload) > 14:
+            day_reset_at_ms = _decode_optional_int(payload[14])
+        day_reset_in_seconds = None
+        if day_reset_at_ms is not None:
+            day_reset_in_seconds = max(0.0, (day_reset_at_ms - now_ms) / 1000)
         return {
             "mode": _decode_text(payload[8]),
             "rpd": _decode_optional_int(payload[9]),
@@ -3464,8 +3437,84 @@ class RedisBackend:
             "adaptive_rpm": _decode_optional_float(payload[11]),
             "adaptive_avg_ms_per_token": _decode_optional_float(payload[12]),
             "adaptive_avg_service_tokens": _decode_optional_float(payload[13]),
-            "adaptive_avg_output_tokens": _decode_optional_float(payload[14]),
+            "day_reset_in_seconds": day_reset_in_seconds,
         }
+
+    def _approximate_fixed_queue_eta(
+        self,
+        *,
+        limits: ModelLimits,
+        estimated_tokens: int,
+        queue_ahead: int,
+        snapshot: ModelSnapshot,
+        state: dict[str, Any],
+    ) -> float:
+        request_at_seconds = snapshot.next_request_free_in_seconds
+        token_at_seconds = snapshot.next_token_free_in_seconds
+        request_interval_seconds = 0.0 if limits.rpm is None else 60.0 / limits.rpm
+        token_interval_seconds = (
+            0.0 if limits.tpm is None else (estimated_tokens * 60.0) / limits.tpm
+        )
+
+        if limits.rpd is None:
+            caller_start_seconds = max(
+                0.0,
+                request_at_seconds,
+                token_at_seconds,
+            )
+            per_job_wait_seconds = max(request_interval_seconds, token_interval_seconds)
+            return caller_start_seconds + (queue_ahead * per_job_wait_seconds)
+
+        day_count = max(0, int(state.get("day_count") or 0))
+        day_reset_in_seconds = float(state.get("day_reset_in_seconds") or 0.0)
+        day_interval_seconds = 86_400.0
+
+        def apply_day_limit(
+            start_seconds: float,
+            current_day_count: int,
+            current_day_reset_in_seconds: float,
+        ) -> tuple[float, int, float]:
+            while (
+                current_day_reset_in_seconds > 0.0
+                and start_seconds >= current_day_reset_in_seconds
+            ):
+                current_day_count = 0
+                current_day_reset_in_seconds += day_interval_seconds
+
+            if current_day_count >= limits.rpd:
+                start_seconds = max(start_seconds, current_day_reset_in_seconds)
+                while start_seconds >= current_day_reset_in_seconds:
+                    current_day_count = 0
+                    current_day_reset_in_seconds += day_interval_seconds
+
+            return start_seconds, current_day_count, current_day_reset_in_seconds
+
+        for _ in range(queue_ahead):
+            start_seconds = max(0.0, request_at_seconds, token_at_seconds)
+            start_seconds, day_count, day_reset_in_seconds = apply_day_limit(
+                start_seconds,
+                day_count,
+                day_reset_in_seconds,
+            )
+            request_at_seconds = (
+                start_seconds
+                if request_interval_seconds == 0.0
+                else start_seconds + request_interval_seconds
+            )
+            token_at_seconds = (
+                start_seconds
+                if token_interval_seconds == 0.0
+                else start_seconds + token_interval_seconds
+            )
+            day_count += 1
+
+        caller_start_seconds = max(0.0, request_at_seconds, token_at_seconds)
+        caller_start_seconds, _, _ = apply_day_limit(
+            caller_start_seconds,
+            day_count,
+            day_reset_in_seconds,
+        )
+        return caller_start_seconds
 
     def _validate_limits(self, *, limits: ModelLimits) -> None:
         minimum_idle_ttl = max(
@@ -3497,13 +3546,13 @@ class RedisBackend:
             queue_position = priority_depth + standard_depth + 1
 
         queue_ahead = max(0, queue_position - 1)
-        base_wait_seconds = max(
-            snapshot.next_request_free_in_seconds,
-            snapshot.next_token_free_in_seconds,
-            snapshot.next_day_free_in_seconds,
-        )
 
         if limits.is_adaptive:
+            base_wait_seconds = max(
+                snapshot.next_request_free_in_seconds,
+                snapshot.next_token_free_in_seconds,
+                snapshot.next_day_free_in_seconds,
+            )
             adaptive_rpm = float(state.get("adaptive_rpm") or ADAPTIVE_INITIAL_RPM)
             adaptive_rpm = max(ADAPTIVE_MIN_RPM, min(ADAPTIVE_MAX_RPM, adaptive_rpm))
             avg_ms_per_token = float(
@@ -3511,7 +3560,6 @@ class RedisBackend:
             )
             avg_service_tokens = float(
                 state.get("adaptive_avg_service_tokens")
-                or state.get("adaptive_avg_output_tokens")
                 or ADAPTIVE_DEFAULT_SERVICE_TOKENS
             )
             avg_job_duration_seconds = max(
@@ -3526,24 +3574,18 @@ class RedisBackend:
                 0.0 if snapshot.running_count < slot_limit else slot_interval_seconds,
             )
             per_job_wait_seconds = max(request_interval_seconds, slot_interval_seconds)
+            eta_seconds = max(
+                0.0,
+                base_wait_seconds + (queue_ahead * per_job_wait_seconds),
+            )
         else:
-            request_interval_seconds = 0.0 if limits.rpm is None else 60.0 / limits.rpm
-            token_interval_seconds = (
-                0.0 if limits.tpm is None else (estimated_tokens * 60.0) / limits.tpm
+            eta_seconds = self._approximate_fixed_queue_eta(
+                limits=limits,
+                estimated_tokens=estimated_tokens,
+                queue_ahead=queue_ahead,
+                snapshot=snapshot,
+                state=state,
             )
-            if limits.rpd is not None:
-                day_count = int(state.get("day_count") or 0)
-                if day_count >= limits.rpd:
-                    base_wait_seconds = max(
-                        base_wait_seconds,
-                        snapshot.next_day_free_in_seconds,
-                    )
-            per_job_wait_seconds = max(
-                request_interval_seconds,
-                token_interval_seconds,
-            )
-
-        eta_seconds = max(0.0, base_wait_seconds + (queue_ahead * per_job_wait_seconds))
         return QueueEstimate(
             eta_seconds=eta_seconds,
             queue_position=queue_position,

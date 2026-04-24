@@ -119,7 +119,6 @@ async def _seed_adaptive_queue(
             "adaptive_rpm": 30.0,
             "adaptive_avg_ms_per_token": 25.0,
             "adaptive_avg_service_tokens": 256.0,
-            "adaptive_avg_output_tokens": 256.0,
         },
     )
 
