@@ -42,6 +42,7 @@ class _LimiterStub:
     acquire_errors: list[BaseException] = field(default_factory=list)
     job_ids: list[str] = field(default_factory=list)
     retry_to_front_flags: list[bool] = field(default_factory=list)
+    timeouts: list[float | None] = field(default_factory=list)
 
     async def acquire(
         self,
@@ -55,9 +56,10 @@ class _LimiterStub:
         timeout: float | None = None,
         job_id: str | None = None,
     ) -> _LeaseStub:
-        del model, limits, estimated_tokens, priority, busy_threshold_seconds, timeout
+        del model, limits, estimated_tokens, priority, busy_threshold_seconds
         self.acquire_calls += 1
         self.retry_to_front_flags.append(retry_to_front)
+        self.timeouts.append(timeout)
         if self.acquire_errors:
             raise self.acquire_errors.pop(0)
         if job_id is not None:
@@ -252,6 +254,69 @@ async def test_execute_requeues_provider_rate_limits_in_normal_queue_order() -> 
     assert metrics.retries == [("rate_limited", 0.0)]
     assert first_lease.completions[0] is not None
     assert first_lease.completions[0].status == CompletionStatus.RATE_LIMITED
+
+
+@pytest.mark.asyncio
+async def test_execute_promotes_acquire_timeout_to_busy_threshold() -> None:
+    limiter = _LimiterStub(leases=[_LeaseStub(waited_seconds=0.0)])
+    executor = RateLimitedRetryExecutor(
+        limiter,
+        retry_policy=RetryPolicy(max_attempts=1, initial_backoff_seconds=0.0),
+    )
+    request = RateLimitedRequest(
+        provider_name="openai",
+        model="gpt-5-nano",
+        limits=ModelLimits(rpm=500, tpm=200_000),
+        estimated_tokens=1_024,
+        operation_name="chat_completion",
+        busy_threshold_seconds=120.0,
+        acquire_timeout_seconds=30.0,
+    )
+
+    async def operation(client: object, context: Any) -> str:
+        del client, context
+        return "ok"
+
+    result = await executor.execute(object(), operation, request=request)
+
+    assert result == "ok"
+    assert limiter.timeouts == [120.0]
+
+
+@pytest.mark.asyncio
+async def test_execute_promotes_retry_budget_to_busy_threshold() -> None:
+    limiter = _LimiterStub(leases=[_LeaseStub(waited_seconds=0.0), _LeaseStub(waited_seconds=0.0)])
+    executor = RateLimitedRetryExecutor(
+        limiter,
+        retry_policy=RetryPolicy(
+            max_attempts=2,
+            max_elapsed_seconds=0.01,
+            initial_backoff_seconds=0.0,
+        ),
+    )
+    request = RateLimitedRequest(
+        provider_name="openai",
+        model="gpt-5-nano",
+        limits=ModelLimits(rpm=500, tpm=200_000),
+        estimated_tokens=1_024,
+        operation_name="chat_completion",
+        busy_threshold_seconds=0.1,
+    )
+    calls = 0
+
+    async def operation(client: object, context: Any) -> str:
+        del client, context
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await asyncio.sleep(0.03)
+            raise ConnectionError("temporary")
+        return "ok"
+
+    result = await executor.execute(object(), operation, request=request)
+
+    assert result == "ok"
+    assert calls == 2
 
 
 @pytest.mark.asyncio

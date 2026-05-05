@@ -2230,6 +2230,50 @@ async def test_fixed_rate_limit_feedback_applies_shared_backoff_and_grows_penalt
 
 
 @pytest.mark.asyncio
+async def test_fixed_stats_eta_includes_shared_backoff_clock(
+    redis_client: object,
+) -> None:
+    namespace = f"erl-fixed-backoff-stats-{uuid.uuid4().hex}"
+    settings = _make_fast_backoff_settings(namespace)
+    backend = RedisBackend.from_url("redis://localhost:6379/15", settings=settings)
+    limiter = DistributedRateLimiter(backend)
+    limits = ModelLimits(rpm=1_000, tpm=1_000_000)
+    model = "gpt-5-fixed-backoff-stats"
+
+    try:
+        lease = await limiter.acquire(
+            model=model,
+            limits=limits,
+            estimated_tokens=1,
+            job_id="fixed-backoff-stats-1",
+        )
+        await lease.complete(
+            CompletionFeedback(
+                status=CompletionStatus.RATE_LIMITED,
+                elapsed_seconds=0.05,
+            )
+        )
+
+        estimate, snapshot = await limiter.stats(
+            model=model,
+            limits=limits,
+            estimated_tokens=1,
+        )
+
+        assert estimate.queue_position == 1
+        assert snapshot.rate_limit_backoff_remaining_seconds is not None
+        assert snapshot.rate_limit_backoff_remaining_seconds > 0.0
+        assert estimate.eta_seconds >= snapshot.rate_limit_backoff_remaining_seconds - 0.03
+        assert estimate.eta_seconds == pytest.approx(
+            snapshot.next_request_free_in_seconds,
+            abs=0.03,
+        )
+    finally:
+        await limiter.aclose()
+        await _delete_namespace(redis_client, namespace)
+
+
+@pytest.mark.asyncio
 async def test_fixed_rate_limit_backoff_penalty_decays_after_quiet_period(
     redis_client: object,
 ) -> None:

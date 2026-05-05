@@ -172,6 +172,12 @@ class SuccessfulAttempt(Generic[ResultT]):
     wait_seconds: float | None
 
 
+@dataclass(frozen=True, slots=True)
+class _EffectiveRequestTiming:
+    acquire_timeout_seconds: float | None
+    retry_max_elapsed_seconds: float | None
+
+
 ExceptionClassifier = Callable[[BaseException, AttemptContext], RetryDecision]
 ResultFeedbackFactory = Callable[[ResultT, AttemptContext, float], CompletionFeedback | None]
 ExceptionFeedbackFactory = Callable[
@@ -329,6 +335,32 @@ class RateLimitedRetryExecutor:
             rng=self._rng,
         )
 
+    def _effective_request_timing(self, request: RateLimitedRequest) -> _EffectiveRequestTiming:
+        acquire_timeout_seconds = request.acquire_timeout_seconds
+        retry_max_elapsed_seconds = self._retry_policy.max_elapsed_seconds
+        busy_threshold_seconds = request.busy_threshold_seconds
+        if busy_threshold_seconds is None:
+            return _EffectiveRequestTiming(
+                acquire_timeout_seconds=acquire_timeout_seconds,
+                retry_max_elapsed_seconds=retry_max_elapsed_seconds,
+            )
+
+        if (
+            acquire_timeout_seconds is not None
+            and acquire_timeout_seconds < busy_threshold_seconds
+        ):
+            acquire_timeout_seconds = busy_threshold_seconds
+        if (
+            retry_max_elapsed_seconds is not None
+            and retry_max_elapsed_seconds < busy_threshold_seconds
+        ):
+            retry_max_elapsed_seconds = busy_threshold_seconds
+
+        return _EffectiveRequestTiming(
+            acquire_timeout_seconds=acquire_timeout_seconds,
+            retry_max_elapsed_seconds=retry_max_elapsed_seconds,
+        )
+
     async def execute(
         self,
         client: ClientT,
@@ -344,6 +376,7 @@ class RateLimitedRetryExecutor:
         model = request.model
         operation_name = request.operation_name
         classifier = classify_exception or default_exception_classifier
+        effective_timing = self._effective_request_timing(request)
         started_at = asyncio.get_running_loop().time()
         self._metrics.job_started(provider=provider, model=model, operation=operation_name)
 
@@ -359,7 +392,10 @@ class RateLimitedRetryExecutor:
             try:
                 retry_to_front = False
                 for attempt_number in range(1, self._retry_policy.max_attempts + 1):
-                    if self._retry_deadline_exceeded(started_at):
+                    if self._retry_deadline_exceeded(
+                        started_at,
+                        max_elapsed_seconds=effective_timing.retry_max_elapsed_seconds,
+                    ):
                         self._metrics.job_finished(
                             provider=provider,
                             model=model,
@@ -383,6 +419,7 @@ class RateLimitedRetryExecutor:
                             base_job_id=base_job_id,
                             attempt_number=attempt_number,
                             retry_to_front=retry_to_front,
+                            acquire_timeout_seconds=effective_timing.acquire_timeout_seconds,
                             classifier=classifier,
                             result_feedback=result_feedback,
                             exception_feedback=exception_feedback,
@@ -442,7 +479,11 @@ class RateLimitedRetryExecutor:
                             reason=exc.code,
                             attempt_number=attempt_number + 1,
                         )
-                        if self._retry_deadline_exceeded(started_at, extra_delay_seconds=retry_delay):
+                        if self._retry_deadline_exceeded(
+                            started_at,
+                            max_elapsed_seconds=effective_timing.retry_max_elapsed_seconds,
+                            extra_delay_seconds=retry_delay,
+                        ):
                             self._metrics.job_finished(
                                 provider=provider,
                                 model=model,
@@ -516,6 +557,7 @@ class RateLimitedRetryExecutor:
         provider = request.provider_name
         model = request.model
         operation_name = request.operation_name
+        effective_timing = self._effective_request_timing(request)
         self._metrics.job_started(provider=provider, model=model, operation=operation_name)
 
         async def _stream() -> AsyncIterator[ChunkT]:
@@ -532,7 +574,10 @@ class RateLimitedRetryExecutor:
             ):
                 retry_to_front = False
                 for attempt_number in range(1, self._retry_policy.max_attempts + 1):
-                    if self._retry_deadline_exceeded(started_at):
+                    if self._retry_deadline_exceeded(
+                        started_at,
+                        max_elapsed_seconds=effective_timing.retry_max_elapsed_seconds,
+                    ):
                         self._metrics.job_finished(
                             provider=provider,
                             model=model,
@@ -572,7 +617,7 @@ class RateLimitedRetryExecutor:
                             priority=request.priority,
                             retry_to_front=retry_to_front,
                             busy_threshold_seconds=request.busy_threshold_seconds,
-                            timeout=request.acquire_timeout_seconds,
+                            timeout=effective_timing.acquire_timeout_seconds,
                             job_id=limiter_job_id,
                         )
                         stream_result = operation(client, context)
@@ -676,7 +721,11 @@ class RateLimitedRetryExecutor:
                             reason=decision.user_code,
                             attempt_number=attempt_number + 1,
                         )
-                        if self._retry_deadline_exceeded(started_at, extra_delay_seconds=retry_delay):
+                        if self._retry_deadline_exceeded(
+                            started_at,
+                            max_elapsed_seconds=effective_timing.retry_max_elapsed_seconds,
+                            extra_delay_seconds=retry_delay,
+                        ):
                             self._metrics.job_finished(
                                 provider=provider,
                                 model=model,
@@ -794,6 +843,7 @@ class RateLimitedRetryExecutor:
         base_job_id: str,
         attempt_number: int,
         retry_to_front: bool,
+        acquire_timeout_seconds: float | None,
         classifier: ExceptionClassifier,
         result_feedback: ResultFeedbackFactory[ResultT],
         exception_feedback: ExceptionFeedbackFactory,
@@ -831,7 +881,7 @@ class RateLimitedRetryExecutor:
                     priority=request.priority,
                     retry_to_front=retry_to_front,
                     busy_threshold_seconds=request.busy_threshold_seconds,
-                    timeout=request.acquire_timeout_seconds,
+                    timeout=acquire_timeout_seconds,
                     job_id=limiter_job_id,
                 )
                 operation_result = operation(client, context)
@@ -954,10 +1004,13 @@ class RateLimitedRetryExecutor:
         self,
         started_at: float,
         *,
+        max_elapsed_seconds: float | None = None,
         extra_delay_seconds: float = 0.0,
     ) -> bool:
-        max_elapsed_seconds = self._retry_policy.max_elapsed_seconds
-        if max_elapsed_seconds is None:
+        effective_max_elapsed_seconds = self._retry_policy.max_elapsed_seconds
+        if max_elapsed_seconds is not None:
+            effective_max_elapsed_seconds = max_elapsed_seconds
+        if effective_max_elapsed_seconds is None:
             return False
         elapsed_seconds = asyncio.get_running_loop().time() - started_at
-        return (elapsed_seconds + extra_delay_seconds) >= max_elapsed_seconds
+        return (elapsed_seconds + extra_delay_seconds) >= effective_max_elapsed_seconds
