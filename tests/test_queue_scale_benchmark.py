@@ -63,7 +63,7 @@ async def _seed_fixed_queue(
         state_key,
         mapping={
             "model": model,
-            "config_signature": limits.config_signature,
+            "config_signature": backend._config_signature(limits),
             "idle_ttl_ms": idle_ttl_ms,
             "request_next_free_ms": 0,
             "token_next_free_ms": 0,
@@ -109,7 +109,7 @@ async def _seed_adaptive_queue(
         mapping={
             "model": model,
             "mode": "adaptive",
-            "config_signature": backend.settings.adaptive_policy.config_signature,
+            "config_signature": backend._adaptive_config_signature(),
             "idle_ttl_ms": idle_ttl_ms,
             "request_next_free_ms": 0,
             "token_next_free_ms": 0,

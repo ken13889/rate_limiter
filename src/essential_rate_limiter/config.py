@@ -190,6 +190,42 @@ class AdaptivePolicySettings:
 
 
 @dataclass(frozen=True, slots=True)
+class RateLimitBackoffSettings:
+    enabled: bool = True
+    base_seconds: float = 1.0
+    max_seconds: float = 60.0
+    multiplier: float = 2.0
+    decay_step_seconds: float = 30.0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise TypeError("enabled must be a bool")
+
+        _validate_positive_float("base_seconds", self.base_seconds)
+        _validate_positive_float("max_seconds", self.max_seconds)
+        _validate_positive_float("multiplier", self.multiplier)
+        _validate_positive_float("decay_step_seconds", self.decay_step_seconds)
+
+        if self.max_seconds < self.base_seconds:
+            raise ValueError("max_seconds must be >= base_seconds")
+        if self.multiplier < 1.0:
+            raise ValueError("multiplier must be >= 1")
+
+    @property
+    def config_signature(self) -> str:
+        return "|".join(
+            [
+                "rlb:v1",
+                f"enabled={1 if self.enabled else 0}",
+                f"baseMs={_signature_milliseconds(self.base_seconds)}",
+                f"maxMs={_signature_milliseconds(self.max_seconds)}",
+                f"mult={format(self.multiplier, '.17g')}",
+                f"decayMs={_signature_milliseconds(self.decay_step_seconds)}",
+            ]
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ModelLimits:
     rpm: float | None = None
     tpm: float | None = None
@@ -236,6 +272,7 @@ class RedisLimiterSettings:
     max_poll_seconds: float = 2.0
     reaper_batch_size: int = 128
     adaptive_policy: AdaptivePolicySettings = field(default_factory=AdaptivePolicySettings)
+    rate_limit_backoff: RateLimitBackoffSettings = field(default_factory=RateLimitBackoffSettings)
 
     def __post_init__(self) -> None:
         for field_name, value in (
@@ -264,3 +301,5 @@ class RedisLimiterSettings:
             raise ValueError("reaper_batch_size must be > 0")
         if not isinstance(self.adaptive_policy, AdaptivePolicySettings):
             raise TypeError("adaptive_policy must be an AdaptivePolicySettings instance")
+        if not isinstance(self.rate_limit_backoff, RateLimitBackoffSettings):
+            raise TypeError("rate_limit_backoff must be a RateLimitBackoffSettings instance")

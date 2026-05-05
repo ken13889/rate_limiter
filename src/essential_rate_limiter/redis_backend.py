@@ -12,7 +12,12 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
-from .config import AdaptivePolicySettings, ModelLimits, RedisLimiterSettings
+from .config import (
+    AdaptivePolicySettings,
+    ModelLimits,
+    RateLimitBackoffSettings,
+    RedisLimiterSettings,
+)
 from .errors import (
     AcquireTimeoutError,
     ConfigurationMismatchError,
@@ -40,6 +45,7 @@ else:  # pragma: no cover
 LOGGER = logging.getLogger("essential_rate_limiter")
 
 DEFAULT_ADAPTIVE_POLICY = AdaptivePolicySettings()
+DEFAULT_RATE_LIMIT_BACKOFF = RateLimitBackoffSettings()
 ADAPTIVE_INITIAL_RPM = DEFAULT_ADAPTIVE_POLICY.initial_rpm
 ADAPTIVE_MIN_RPM = DEFAULT_ADAPTIVE_POLICY.min_rpm
 ADAPTIVE_MAX_RPM = DEFAULT_ADAPTIVE_POLICY.max_rpm
@@ -388,7 +394,11 @@ local function init_state()
             "day_reset_at_ms", initial_day_reset_at_ms(),
             "day_next_free_ms", 0,
             "queue_seq", 0,
-            "retry_queue_seq", 0
+            "retry_queue_seq", 0,
+            "rate_limit_backoff_level", 0,
+            "rate_limit_backoff_until_ms", 0,
+            "rate_limit_backoff_last_event_ms", 0,
+            "rate_limit_backoff_last_penalty_ms", 0
         )
     else
         if active_entries then
@@ -1287,7 +1297,11 @@ local function init_state()
             "token_next_free_ms", 0,
             "day_next_free_ms", 0,
             "queue_seq", 0,
-            "retry_queue_seq", 0
+            "retry_queue_seq", 0,
+            "rate_limit_backoff_level", 0,
+            "rate_limit_backoff_until_ms", 0,
+            "rate_limit_backoff_last_event_ms", 0,
+            "rate_limit_backoff_last_penalty_ms", 0
         )
         ensure_adaptive_fields(initial_rpm)
     else
@@ -2120,6 +2134,11 @@ local fast_ms_per_token_ewma_weight = tonumber(ARGV[18])
 local slow_ms_per_token_ewma_weight = tonumber(ARGV[19])
 local max_upward_step_fraction_per_interval = tonumber(ARGV[20])
 local min_upward_step_rpm = tonumber(ARGV[21])
+local backoff_enabled = ARGV[22] == "1"
+local backoff_base_ms = tonumber(ARGV[23])
+local backoff_max_ms = tonumber(ARGV[24])
+local backoff_multiplier = tonumber(ARGV[25])
+local backoff_decay_step_ms = tonumber(ARGV[26])
 
 local job_key = job_prefix .. job_id
 local job_state = redis.call("HGET", job_key, "state")
@@ -2142,6 +2161,61 @@ local function state_mode()
         return "adaptive"
     end
     return "fixed"
+end
+
+local function decayed_rate_limit_backoff_level(stored_level, last_event_ms, now_ms)
+    if not stored_level or stored_level <= 0 then
+        return 0
+    end
+    if not last_event_ms or last_event_ms <= 0 then
+        return math.max(0, stored_level)
+    end
+    if not backoff_decay_step_ms or backoff_decay_step_ms <= 0 then
+        return math.max(0, stored_level)
+    end
+    if now_ms <= last_event_ms then
+        return math.max(0, stored_level)
+    end
+    return math.max(0, stored_level - ((now_ms - last_event_ms) / backoff_decay_step_ms))
+end
+
+local function apply_shared_rate_limit_backoff()
+    if status ~= "rate_limited" then
+        return
+    end
+    if not backoff_enabled then
+        return
+    end
+    if redis.call("EXISTS", state_key) == 0 then
+        return
+    end
+    if job_state ~= "running" then
+        return
+    end
+
+    local time_parts = redis.call("TIME")
+    local now_ms = (tonumber(time_parts[1]) * 1000) + math.floor(tonumber(time_parts[2]) / 1000)
+    local stored_level = tonumber(redis.call("HGET", state_key, "rate_limit_backoff_level")) or 0
+    local stored_until_ms = tonumber(redis.call("HGET", state_key, "rate_limit_backoff_until_ms")) or 0
+    local last_event_ms = tonumber(redis.call("HGET", state_key, "rate_limit_backoff_last_event_ms")) or 0
+    local current_level = decayed_rate_limit_backoff_level(stored_level, last_event_ms, now_ms)
+    local next_level = current_level + 1
+    local penalty_ms = math.min(
+        backoff_max_ms,
+        math.max(1, math.ceil(backoff_base_ms * (backoff_multiplier ^ next_level)))
+    )
+    local backoff_until_ms = math.max(stored_until_ms, now_ms + penalty_ms)
+    local existing_request_next_free_ms = tonumber(redis.call("HGET", state_key, "request_next_free_ms")) or 0
+
+    redis.call(
+        "HSET",
+        state_key,
+        "rate_limit_backoff_level", next_level,
+        "rate_limit_backoff_until_ms", backoff_until_ms,
+        "rate_limit_backoff_last_event_ms", now_ms,
+        "rate_limit_backoff_last_penalty_ms", penalty_ms,
+        "request_next_free_ms", math.max(existing_request_next_free_ms, backoff_until_ms)
+    )
 end
 
 local function update_adaptive_state()
@@ -2453,6 +2527,7 @@ local function update_fixed_state()
     )
 end
 
+apply_shared_rate_limit_backoff()
 update_fixed_state()
 update_adaptive_state()
 
@@ -2801,6 +2876,11 @@ local fast_ms_per_token_ewma_weight = tonumber(ARGV[17])
 local slow_ms_per_token_ewma_weight = tonumber(ARGV[18])
 local max_upward_step_fraction_per_interval = tonumber(ARGV[19])
 local min_upward_step_rpm = tonumber(ARGV[20])
+local backoff_enabled = ARGV[21] == "1"
+local backoff_base_ms = tonumber(ARGV[22])
+local backoff_max_ms = tonumber(ARGV[23])
+local backoff_multiplier = tonumber(ARGV[24])
+local backoff_decay_step_ms = tonumber(ARGV[25])
 
 local time_parts = redis.call("TIME")
 local now_ms = (tonumber(time_parts[1]) * 1000) + math.floor(tonumber(time_parts[2]) / 1000)
@@ -2834,6 +2914,22 @@ local function clamp(value, lower, upper)
         return upper
     end
     return value
+end
+
+local function current_rate_limit_backoff_level(stored_level, last_event_ms)
+    if not stored_level or stored_level <= 0 then
+        return 0
+    end
+    if not last_event_ms or last_event_ms <= 0 then
+        return math.max(0, stored_level)
+    end
+    if not backoff_decay_step_ms or backoff_decay_step_ms <= 0 then
+        return math.max(0, stored_level)
+    end
+    if now_ms <= last_event_ms then
+        return math.max(0, stored_level)
+    end
+    return math.max(0, stored_level - ((now_ms - last_event_ms) / backoff_decay_step_ms))
 end
 
 local function detected_state_mode()
@@ -3017,7 +3113,11 @@ local state_values = redis.call(
     "adaptive_last_transition_ms",
     "adaptive_last_increase_ms",
     "adaptive_last_decrease_ms",
-    "adaptive_last_transition_reason"
+    "adaptive_last_transition_reason",
+    "rate_limit_backoff_level",
+    "rate_limit_backoff_until_ms",
+    "rate_limit_backoff_last_event_ms",
+    "rate_limit_backoff_last_penalty_ms"
 )
 
 local request_next_free_ms = tonumber(state_values[1]) or 0
@@ -3058,6 +3158,18 @@ if state_exists == 1 then
     end
 end
 
+local rate_limit_backoff_level = nil
+local rate_limit_backoff_until_ms = nil
+local rate_limit_backoff_last_penalty_ms = nil
+if state_exists == 1 and backoff_enabled then
+    rate_limit_backoff_level = current_rate_limit_backoff_level(
+        tonumber(state_values[24]),
+        tonumber(state_values[26])
+    )
+    rate_limit_backoff_until_ms = tonumber(state_values[25]) or 0
+    rate_limit_backoff_last_penalty_ms = tonumber(state_values[27]) or 0
+end
+
 return {
     "snapshot",
     now_ms,
@@ -3086,7 +3198,12 @@ return {
     state_values[21] or "",
     state_values[22] or "",
     state_values[23] or "",
-    state_values[24] or ""
+    (
+        state_exists == 1 and backoff_enabled and rate_limit_backoff_level ~= nil
+        and string.format("%.17g", rate_limit_backoff_level)
+    ) or "",
+    state_exists == 1 and backoff_enabled and rate_limit_backoff_until_ms or "",
+    state_exists == 1 and backoff_enabled and rate_limit_backoff_last_penalty_ms or ""
 }
 """
 
@@ -3645,8 +3762,24 @@ class RedisBackend:
     def _adaptive_policy(self) -> AdaptivePolicySettings:
         return self.settings.adaptive_policy
 
+    def _rate_limit_backoff(self) -> RateLimitBackoffSettings:
+        return self.settings.rate_limit_backoff
+
+    def _rate_limit_backoff_signature(self) -> str:
+        return self._rate_limit_backoff().config_signature
+
     def _adaptive_config_signature(self) -> str:
-        return self._adaptive_policy().config_signature
+        return "|".join(
+            [
+                self._adaptive_policy().config_signature,
+                self._rate_limit_backoff_signature(),
+            ]
+        )
+
+    def _config_signature(self, limits: ModelLimits) -> str:
+        if limits.is_adaptive:
+            return self._adaptive_config_signature()
+        return "|".join([limits.config_signature, self._rate_limit_backoff_signature()])
 
     def _adaptive_policy_args(self) -> list[str]:
         policy = self._adaptive_policy()
@@ -3671,6 +3804,16 @@ class RedisBackend:
             format(policy.min_upward_step_rpm, ".17g"),
         ]
 
+    def _rate_limit_backoff_args(self) -> list[str]:
+        backoff = self._rate_limit_backoff()
+        return [
+            "1" if backoff.enabled else "0",
+            str(_milliseconds(backoff.base_seconds)),
+            str(_milliseconds(backoff.max_seconds)),
+            format(backoff.multiplier, ".17g"),
+            str(_milliseconds(backoff.decay_step_seconds)),
+        ]
+
     def _acquire_args(
         self,
         *,
@@ -3691,7 +3834,7 @@ class RedisBackend:
                 str(estimated_tokens),
                 "1" if priority else "0",
                 "1" if retry_to_front else "0",
-                limits.config_signature,
+                self._config_signature(limits),
                 "" if limits.rpm is None else format(limits.rpm, ".17g"),
                 "" if limits.tpm is None else format(limits.tpm, ".17g"),
                 "" if limits.rpd is None else str(limits.rpd),
@@ -3753,7 +3896,7 @@ class RedisBackend:
                 model,
                 str(estimated_tokens),
                 "1" if priority else "0",
-                limits.config_signature,
+                self._config_signature(limits),
                 "" if limits.rpm is None else format(limits.rpm, ".17g"),
                 "" if limits.tpm is None else format(limits.tpm, ".17g"),
                 "" if limits.rpd is None else str(limits.rpd),
@@ -3825,6 +3968,7 @@ class RedisBackend:
             format(policy.slow_ms_per_token_ewma_weight, ".17g"),
             format(policy.max_upward_step_fraction_per_interval, ".17g"),
             format(policy.min_upward_step_rpm, ".17g"),
+            *self._rate_limit_backoff_args(),
         ]
 
     async def _acquire_once(
@@ -3948,6 +4092,7 @@ class RedisBackend:
                     self._job_prefix,
                     str(self.settings.reaper_batch_size),
                     *self._adaptive_policy_args(),
+                    *self._rate_limit_backoff_args(),
                 ],
                 client=self._client,
             )
@@ -3983,6 +4128,13 @@ class RedisBackend:
                 0.0,
                 (float(adaptive_cooldown_until_ms) - now_ms) / 1000,
             )
+        rate_limit_backoff_remaining_seconds = None
+        rate_limit_backoff_until_ms = state.get("rate_limit_backoff_until_ms")
+        if rate_limit_backoff_until_ms is not None:
+            rate_limit_backoff_remaining_seconds = max(
+                0.0,
+                (float(rate_limit_backoff_until_ms) - now_ms) / 1000,
+            )
         return ModelSnapshot(
             model=model,
             priority_depth=priority_depth,
@@ -3998,6 +4150,13 @@ class RedisBackend:
             adaptive_window_rate_limits=state.get("adaptive_window_rate_limits"),
             adaptive_window_slowdowns=state.get("adaptive_window_slowdowns"),
             adaptive_last_transition_reason=state.get("adaptive_last_transition_reason"),
+            rate_limit_backoff_remaining_seconds=rate_limit_backoff_remaining_seconds,
+            rate_limit_backoff_level=state.get("rate_limit_backoff_level"),
+            rate_limit_backoff_last_penalty_seconds=(
+                None
+                if state.get("rate_limit_backoff_last_penalty_ms") is None
+                else float(state["rate_limit_backoff_last_penalty_ms"]) / 1000
+            ),
         )
 
     def _snapshot_from_cleanup_payload(self, *, model: str, payload: list[Any]) -> ModelSnapshot:
@@ -4059,6 +4218,9 @@ class RedisBackend:
         adaptive_last_increase_ms = None
         adaptive_last_decrease_ms = None
         adaptive_last_transition_reason = None
+        rate_limit_backoff_level = None
+        rate_limit_backoff_until_ms = None
+        rate_limit_backoff_last_penalty_ms = None
 
         if len(payload) > 26:
             adaptive_target_rpm = _decode_optional_float(payload[11])
@@ -4081,6 +4243,10 @@ class RedisBackend:
                 if adaptive_last_transition_reason_text == ""
                 else adaptive_last_transition_reason_text
             )
+            if len(payload) > 29:
+                rate_limit_backoff_level = _decode_optional_float(payload[27])
+                rate_limit_backoff_until_ms = _decode_optional_int(payload[28])
+                rate_limit_backoff_last_penalty_ms = _decode_optional_int(payload[29])
         else:
             adaptive_effective_rpm = _decode_optional_float(payload[11])
             adaptive_target_rpm = adaptive_effective_rpm
@@ -4106,6 +4272,9 @@ class RedisBackend:
             "adaptive_last_increase_ms": adaptive_last_increase_ms,
             "adaptive_last_decrease_ms": adaptive_last_decrease_ms,
             "adaptive_last_transition_reason": adaptive_last_transition_reason,
+            "rate_limit_backoff_level": rate_limit_backoff_level,
+            "rate_limit_backoff_until_ms": rate_limit_backoff_until_ms,
+            "rate_limit_backoff_last_penalty_ms": rate_limit_backoff_last_penalty_ms,
             "day_reset_in_seconds": day_reset_in_seconds,
         }
 

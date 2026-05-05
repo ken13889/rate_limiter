@@ -135,3 +135,6 @@ class ModelSnapshot:
     adaptive_window_rate_limits: int | None = None
     adaptive_window_slowdowns: int | None = None
     adaptive_last_transition_reason: str | None = None
+    rate_limit_backoff_remaining_seconds: float | None = None
+    rate_limit_backoff_level: float | None = None
+    rate_limit_backoff_last_penalty_seconds: float | None = None

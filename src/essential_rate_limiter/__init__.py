@@ -1,6 +1,11 @@
 from importlib.metadata import PackageNotFoundError, version
 
-from .config import AdaptivePolicySettings, ModelLimits, RedisLimiterSettings
+from .config import (
+    AdaptivePolicySettings,
+    ModelLimits,
+    RateLimitBackoffSettings,
+    RedisLimiterSettings,
+)
 from .errors import (
     AcquireTimeoutError,
     ConfigurationMismatchError,
@@ -58,6 +63,7 @@ __all__ = [
     "QueueEstimate",
     "QueuePriority",
     "QueueWarningKind",
+    "RateLimitBackoffSettings",
     "RateLimiterError",
     "RedisLimiterSettings",
     "__version__",

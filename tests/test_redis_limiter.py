@@ -18,6 +18,7 @@ from essential_rate_limiter import (
     JobResolutionError,
     ModelBusyError,
     ModelLimits,
+    RateLimitBackoffSettings,
     RedisLimiterSettings,
 )
 from essential_rate_limiter.redis_backend import RedisBackend
@@ -47,7 +48,7 @@ async def _seed_fixed_rpd_backlog(
         mapping={
             "model": model,
             "mode": "fixed",
-            "config_signature": limits.config_signature,
+            "config_signature": limiter._backend._config_signature(limits),
             "idle_ttl_ms": 120_000,
             "rpd": limits.rpd,
             "request_next_free_ms": 0,
@@ -107,6 +108,29 @@ def _make_fast_adaptive_settings(
     return RedisLimiterSettings(
         namespace=namespace,
         adaptive_policy=AdaptivePolicySettings(**policy_kwargs),
+        rate_limit_backoff=RateLimitBackoffSettings(
+            base_seconds=0.05,
+            max_seconds=0.5,
+            multiplier=2.0,
+            decay_step_seconds=1.0,
+        ),
+    )
+
+
+def _make_fast_backoff_settings(
+    namespace: str,
+    **backoff_overrides: Any,
+) -> RedisLimiterSettings:
+    backoff_kwargs: dict[str, Any] = {
+        "base_seconds": 0.05,
+        "max_seconds": 0.5,
+        "multiplier": 2.0,
+        "decay_step_seconds": 1.0,
+    }
+    backoff_kwargs.update(backoff_overrides)
+    return RedisLimiterSettings(
+        namespace=namespace,
+        rate_limit_backoff=RateLimitBackoffSettings(**backoff_kwargs),
     )
 
 
@@ -299,7 +323,7 @@ async def test_rpd_queue_waits_for_next_reset_when_eta_is_within_threshold(
         state_key,
         mapping={
             "model": model,
-            "config_signature": limits.config_signature,
+            "config_signature": limiter_one._backend._config_signature(limits),
             "idle_ttl_ms": 60_000,
             "rpd": 1,
             "request_next_free_ms": 0,
@@ -575,7 +599,7 @@ async def test_expired_running_entries_do_not_block_limit_change(
             state_key,
             mapping={
                 "model": "gpt-5-mini",
-                "config_signature": old_limits.config_signature,
+                "config_signature": backend._config_signature(old_limits),
                 "idle_ttl_ms": 60_000,
                 "request_next_free_ms": 0,
                 "token_next_free_ms": 0,
@@ -648,7 +672,7 @@ async def test_cleanup_reaps_stale_queued_head(
             state_key,
             mapping={
                 "model": "gpt-5-mini",
-                "config_signature": limits.config_signature,
+                "config_signature": backend._config_signature(limits),
                 "request_next_free_ms": 0,
                 "token_next_free_ms": 0,
                 "day_next_free_ms": 0,
@@ -720,7 +744,7 @@ async def test_acquire_ignores_stale_backlog_beyond_single_reaper_batch(
             state_key,
             mapping={
                 "model": "gpt-5-mini",
-                "config_signature": limits.config_signature,
+                "config_signature": backend._config_signature(limits),
                 "idle_ttl_ms": 60_000,
                 "request_next_free_ms": 0,
                 "token_next_free_ms": 0,
@@ -840,7 +864,7 @@ async def test_snapshot_reaps_stale_entries_across_multiple_batches(
             state_key,
             mapping={
                 "model": "gpt-5-mini",
-                "config_signature": limits.config_signature,
+                "config_signature": backend._config_signature(limits),
                 "idle_ttl_ms": 60_000,
                 "request_next_free_ms": 0,
                 "token_next_free_ms": 0,
@@ -1089,6 +1113,9 @@ async def test_stats_uses_single_snapshot_payload_without_follow_up_state_read(
             1_000_000,
             999_000,
             "rate_limited",
+            1.5,
+            1_003_000,
+            2_000,
         ]
 
     async def _unexpected_hgetall(*args: object, **kwargs: object) -> dict[str, object]:
@@ -1120,8 +1147,11 @@ async def test_stats_uses_single_snapshot_payload_without_follow_up_state_read(
     assert snapshot.adaptive_window_rate_limits == 1
     assert snapshot.adaptive_window_slowdowns == 0
     assert snapshot.adaptive_last_transition_reason == "rate_limited"
+    assert snapshot.rate_limit_backoff_level == pytest.approx(1.5)
+    assert snapshot.rate_limit_backoff_remaining_seconds == pytest.approx(3.0)
+    assert snapshot.rate_limit_backoff_last_penalty_seconds == pytest.approx(2.0)
     assert estimate.queue_position == 2
-    assert estimate.eta_seconds == pytest.approx(2.0)
+    assert estimate.eta_seconds == pytest.approx(2.5)
 
 
 @pytest.mark.asyncio
@@ -1189,7 +1219,7 @@ async def test_estimate_ignores_inactive_mismatched_state_clocks(
         state_key,
         mapping={
             "model": "gpt-5-mini",
-            "config_signature": old_limits.config_signature,
+            "config_signature": limiter_one._backend._config_signature(old_limits),
             "idle_ttl_ms": 60_000,
             "request_next_free_ms": now_ms + 60_000,
             "token_next_free_ms": 0,
@@ -2142,6 +2172,112 @@ async def test_adaptive_success_with_zero_elapsed_keeps_ms_per_token_stable(
 
 
 @pytest.mark.asyncio
+async def test_fixed_rate_limit_feedback_applies_shared_backoff_and_grows_penalty(
+    redis_client: object,
+) -> None:
+    namespace = f"erl-fixed-backoff-{uuid.uuid4().hex}"
+    settings = _make_fast_backoff_settings(namespace)
+    backend = RedisBackend.from_url("redis://localhost:6379/15", settings=settings)
+    limiter = DistributedRateLimiter(backend)
+    limits = ModelLimits(rpm=1_000, tpm=1_000_000)
+    model = "gpt-5-fixed-backoff"
+    state_key = backend._keys(model)[0]
+
+    try:
+        first = await limiter.acquire(
+            model=model,
+            limits=limits,
+            estimated_tokens=1,
+            job_id="fixed-backoff-1",
+        )
+        await first.complete(
+            CompletionFeedback(
+                status=CompletionStatus.RATE_LIMITED,
+                elapsed_seconds=0.05,
+            )
+        )
+
+        first_penalty_ms = int(await redis_client.hget(state_key, "rate_limit_backoff_last_penalty_ms"))
+        snapshot = await limiter.snapshot(model=model)
+
+        assert snapshot.rate_limit_backoff_level is not None
+        assert 0.0 < snapshot.rate_limit_backoff_level <= 1.0
+        assert snapshot.rate_limit_backoff_remaining_seconds is not None
+        assert snapshot.rate_limit_backoff_remaining_seconds > 0.05
+
+        started_at = time.perf_counter()
+        second = await limiter.acquire(
+            model=model,
+            limits=limits,
+            estimated_tokens=1,
+            job_id="fixed-backoff-2",
+        )
+        first_wait_seconds = time.perf_counter() - started_at
+        await second.complete(
+            CompletionFeedback(
+                status=CompletionStatus.RATE_LIMITED,
+                elapsed_seconds=0.05,
+            )
+        )
+
+        second_penalty_ms = int(await redis_client.hget(state_key, "rate_limit_backoff_last_penalty_ms"))
+
+        assert first_wait_seconds >= (first_penalty_ms / 1000) - 0.03
+        assert second_penalty_ms > first_penalty_ms
+    finally:
+        await limiter.aclose()
+        await _delete_namespace(redis_client, namespace)
+
+
+@pytest.mark.asyncio
+async def test_fixed_rate_limit_backoff_penalty_decays_after_quiet_period(
+    redis_client: object,
+) -> None:
+    namespace = f"erl-fixed-backoff-decay-{uuid.uuid4().hex}"
+    settings = _make_fast_backoff_settings(namespace, decay_step_seconds=0.15)
+    backend = RedisBackend.from_url("redis://localhost:6379/15", settings=settings)
+    limiter = DistributedRateLimiter(backend)
+    limits = ModelLimits(rpm=1_000, tpm=1_000_000)
+    model = "gpt-5-fixed-backoff-decay"
+    state_key = backend._keys(model)[0]
+
+    try:
+        first = await limiter.acquire(
+            model=model,
+            limits=limits,
+            estimated_tokens=1,
+            job_id="fixed-backoff-decay-1",
+        )
+        await first.complete(CompletionFeedback(status=CompletionStatus.RATE_LIMITED, elapsed_seconds=0.05))
+
+        second = await limiter.acquire(
+            model=model,
+            limits=limits,
+            estimated_tokens=1,
+            job_id="fixed-backoff-decay-2",
+        )
+        await second.complete(CompletionFeedback(status=CompletionStatus.RATE_LIMITED, elapsed_seconds=0.05))
+        second_penalty_ms = int(await redis_client.hget(state_key, "rate_limit_backoff_last_penalty_ms"))
+        await redis_client.hset(state_key, mapping={"request_next_free_ms": 0})
+
+        await asyncio.sleep(0.35)
+
+        third = await limiter.acquire(
+            model=model,
+            limits=limits,
+            estimated_tokens=1,
+            job_id="fixed-backoff-decay-3",
+        )
+        await third.complete(CompletionFeedback(status=CompletionStatus.RATE_LIMITED, elapsed_seconds=0.05))
+        decayed_penalty_ms = int(await redis_client.hget(state_key, "rate_limit_backoff_last_penalty_ms"))
+
+        assert decayed_penalty_ms < second_penalty_ms
+    finally:
+        await limiter.aclose()
+        await _delete_namespace(redis_client, namespace)
+
+
+@pytest.mark.asyncio
 async def test_adaptive_rate_limit_feedback_reduces_rpm_and_extends_request_clock(
     redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
 ) -> None:
@@ -2171,11 +2307,26 @@ async def test_adaptive_rate_limit_feedback_reduces_rpm_and_extends_request_cloc
     after_effective_rpm = float(await redis_client.hget(state_key, "adaptive_effective_rpm"))
     after_next_free_ms = float(await redis_client.hget(state_key, "request_next_free_ms"))
     cooldown_until_ms = int(await redis_client.hget(state_key, "adaptive_cooldown_until_ms"))
+    rate_limit_backoff_until_ms = int(await redis_client.hget(state_key, "rate_limit_backoff_until_ms"))
+    rate_limit_backoff_level = float(await redis_client.hget(state_key, "rate_limit_backoff_level"))
+    rate_limit_backoff_last_penalty_ms = int(
+        await redis_client.hget(state_key, "rate_limit_backoff_last_penalty_ms")
+    )
+    snapshot = await limiter_one.snapshot(model=model)
 
     assert after_target_rpm < before_target_rpm
     assert after_effective_rpm < before_effective_rpm
     assert after_next_free_ms >= before_next_free_ms
+    assert after_next_free_ms >= rate_limit_backoff_until_ms
     assert cooldown_until_ms > 0
+    assert rate_limit_backoff_level >= 1.0
+    assert rate_limit_backoff_last_penalty_ms > 0
+    assert snapshot.rate_limit_backoff_remaining_seconds is not None
+    assert snapshot.rate_limit_backoff_remaining_seconds > 0.0
+    assert snapshot.rate_limit_backoff_level is not None
+    assert 0.0 < snapshot.rate_limit_backoff_level <= rate_limit_backoff_level
+    assert snapshot.rate_limit_backoff_last_penalty_seconds is not None
+    assert snapshot.rate_limit_backoff_last_penalty_seconds > 0.0
 
 
 @pytest.mark.asyncio
@@ -2413,7 +2564,7 @@ async def test_adaptive_policy_signature_mismatch_fails_closed_when_active_and_r
             estimated_tokens=10,
             job_id="adaptive-signature-new-idle",
         )
-        assert await redis_client.hget(state_key, "config_signature") == new_settings.adaptive_policy.config_signature
+        assert await redis_client.hget(state_key, "config_signature") == new_backend._adaptive_config_signature()
         await new_lease.release()
     finally:
         await old_limiter.aclose()

@@ -57,6 +57,8 @@ class RetryPolicy:
     max_backoff_seconds: float = 20.0
     backoff_multiplier: float = 2.0
     jitter_ratio: float = 0.1
+    rate_limit_retry_to_front: bool = False
+    rate_limit_local_delay_seconds: float = 0.0
 
     def __post_init__(self) -> None:
         if self.max_attempts <= 0:
@@ -67,6 +69,7 @@ class RetryPolicy:
             ("max_backoff_seconds", self.max_backoff_seconds),
             ("backoff_multiplier", self.backoff_multiplier),
             ("jitter_ratio", self.jitter_ratio),
+            ("rate_limit_local_delay_seconds", self.rate_limit_local_delay_seconds),
         ):
             if value is None:
                 continue
@@ -76,18 +79,37 @@ class RetryPolicy:
                 raise ValueError(f"{name} must be >= 0")
         if self.backoff_multiplier < 1.0:
             raise ValueError("backoff_multiplier must be >= 1")
+        if not isinstance(self.rate_limit_retry_to_front, bool):
+            raise TypeError("rate_limit_retry_to_front must be a bool")
+
+    def _jittered_delay_seconds(self, *, base_delay: float, rng: random.Random) -> float:
+        if base_delay == 0 or self.jitter_ratio == 0:
+            return base_delay
+        jitter = base_delay * self.jitter_ratio
+        lower_bound = max(0.0, base_delay - jitter)
+        upper_bound = base_delay + jitter
+        return rng.uniform(lower_bound, upper_bound)
 
     def delay_seconds(self, *, attempt_number: int, rng: random.Random) -> float:
         if attempt_number <= 1:
             return 0.0
         base_delay = self.initial_backoff_seconds * (self.backoff_multiplier ** (attempt_number - 2))
         capped_delay = min(self.max_backoff_seconds, base_delay)
-        if capped_delay == 0 or self.jitter_ratio == 0:
-            return capped_delay
-        jitter = capped_delay * self.jitter_ratio
-        lower_bound = max(0.0, capped_delay - jitter)
-        upper_bound = capped_delay + jitter
-        return rng.uniform(lower_bound, upper_bound)
+        return self._jittered_delay_seconds(base_delay=capped_delay, rng=rng)
+
+    def delay_seconds_for_reason(
+        self,
+        *,
+        reason: str,
+        attempt_number: int,
+        rng: random.Random,
+    ) -> float:
+        if reason == "rate_limited":
+            return self._jittered_delay_seconds(
+                base_delay=self.rate_limit_local_delay_seconds,
+                rng=rng,
+            )
+        return self.delay_seconds(attempt_number=attempt_number, rng=rng)
 
 
 @dataclass(slots=True)
@@ -213,7 +235,7 @@ def default_exception_classifier(exc: BaseException, context: AttemptContext) ->
             user_code="rate_limited",
             user_message="The provider is rate limiting requests right now. Please try again shortly.",
             completion_status=CompletionStatus.RATE_LIMITED,
-            retry_to_front=True,
+            retry_to_front=False,
         )
     if _is_transient_transport_error(exc):
         return RetryDecision(
@@ -294,6 +316,18 @@ class RateLimitedRetryExecutor:
         self._metrics = metrics or NoOpRetryMetrics()
         self._span_recorder = span_recorder or NoOpSpanRecorder()
         self._rng = rng or random.Random()
+
+    def _retry_to_front(self, *, reason: str, default_retry_to_front: bool) -> bool:
+        if reason == "rate_limited":
+            return self._retry_policy.rate_limit_retry_to_front
+        return default_retry_to_front
+
+    def _retry_delay_seconds(self, *, reason: str, attempt_number: int) -> float:
+        return self._retry_policy.delay_seconds_for_reason(
+            reason=reason,
+            attempt_number=attempt_number,
+            rng=self._rng,
+        )
 
     async def execute(
         self,
@@ -404,9 +438,9 @@ class RateLimitedRetryExecutor:
                             raise
 
                         retry_to_front = exc.retry_to_front
-                        retry_delay = self._retry_policy.delay_seconds(
+                        retry_delay = self._retry_delay_seconds(
+                            reason=exc.code,
                             attempt_number=attempt_number + 1,
-                            rng=self._rng,
                         )
                         if self._retry_deadline_exceeded(started_at, extra_delay_seconds=retry_delay):
                             self._metrics.job_finished(
@@ -602,7 +636,10 @@ class RateLimitedRetryExecutor:
                             code=decision.user_code,
                             message=decision.user_message,
                             retryable=decision.retryable,
-                            retry_to_front=decision.retry_to_front,
+                            retry_to_front=self._retry_to_front(
+                                reason=decision.user_code,
+                                default_retry_to_front=decision.retry_to_front,
+                            ),
                         )
                         if not decision.retryable or attempt_number >= self._retry_policy.max_attempts:
                             self._metrics.job_finished(
@@ -635,9 +672,9 @@ class RateLimitedRetryExecutor:
                                 ) from None
                             raise user_error from None
                         retry_to_front = user_error.retry_to_front
-                        retry_delay = self._retry_policy.delay_seconds(
+                        retry_delay = self._retry_delay_seconds(
+                            reason=decision.user_code,
                             attempt_number=attempt_number + 1,
-                            rng=self._rng,
                         )
                         if self._retry_deadline_exceeded(started_at, extra_delay_seconds=retry_delay):
                             self._metrics.job_finished(
@@ -835,7 +872,10 @@ class RateLimitedRetryExecutor:
                     code=decision.user_code,
                     message=decision.user_message,
                     retryable=decision.retryable,
-                    retry_to_front=decision.retry_to_front,
+                    retry_to_front=self._retry_to_front(
+                        reason=decision.user_code,
+                        default_retry_to_front=decision.retry_to_front,
+                    ),
                 ) from None
 
             elapsed_seconds = asyncio.get_running_loop().time() - started_at

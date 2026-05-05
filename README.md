@@ -87,7 +87,7 @@ The repository also ships `essential_rate_limiter_retry`, a small retry library 
 Use it when you want provider calls to:
 
 - retry transient transport and server failures
-- requeue rate-limit-related failures at the front of the limiter queue
+- retry provider `429` failures through the shared limiter gate instead of only sleeping locally
 - stop retrying after either a maximum attempt count or a total retry time budget
 - emit Prometheus metrics, Loki-friendly JSON logs, and Tempo spans when configured
 
@@ -118,10 +118,15 @@ result = await executor.execute(
 
 Retry semantics:
 
-- limiter pressure such as `ModelBusyError`, acquire timeouts, and provider `429` errors are retried at the front of the queue
-- other retryable failures use the standard queue order
+- limiter pressure such as `ModelBusyError` and acquire timeouts are retried at the front of the queue
+- provider `429` errors are requeued in normal queue order by default and rely on the shared Redis cooldown to hold admission across workers
+- other retryable failures use the standard queue order and the normal local exponential backoff
 - once the retry budget is exhausted, the wrapper raises a sanitized `RetryExhaustedError`
 - streaming retries only happen before the first chunk is emitted
+
+Provider-rate-limit backoff is configurable through `RedisLimiterSettings.rate_limit_backoff`.
+The retry wrapper keeps local delay near zero for `429` by default so it does not double-wait against the shared Redis cooldown.
+If you need to override that behavior for a specific integration, use `RetryPolicy(rate_limit_local_delay_seconds=..., rate_limit_retry_to_front=...)`.
 
 Observability surface:
 
@@ -304,6 +309,7 @@ Top-level imports include:
 
 - `DistributedRateLimiter`
 - `ModelLimits`
+- `RateLimitBackoffSettings`
 - `RedisLimiterSettings`
 - `ModelBusyError`
 - `CompletionFeedback`

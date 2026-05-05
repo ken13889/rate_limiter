@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from essential_rate_limiter import CompletionFeedback, ModelLimits
+from essential_rate_limiter import CompletionFeedback, CompletionStatus, ModelLimits
 from essential_rate_limiter.errors import ModelBusyError
 from essential_rate_limiter_retry import (
     LokiJsonFormatter,
@@ -123,13 +123,17 @@ def _request() -> RateLimitedRequest:
     )
 
 
+class _RateLimitErrorStub(Exception):
+    status_code = 429
+
+
 @pytest.mark.asyncio
 async def test_execute_retries_transient_provider_error_then_succeeds() -> None:
     limiter = _LimiterStub(leases=[_LeaseStub(waited_seconds=1.0), _LeaseStub(waited_seconds=0.5)])
     metrics = _MetricsStub()
     executor = RateLimitedRetryExecutor(
         limiter,
-        retry_policy=RetryPolicy(max_attempts=2, initial_backoff_seconds=0.0),
+        retry_policy=RetryPolicy(max_attempts=2, initial_backoff_seconds=1.5, jitter_ratio=0.0),
         metrics=metrics,
     )
     calls = 0
@@ -147,7 +151,7 @@ async def test_execute_retries_transient_provider_error_then_succeeds() -> None:
     assert result == "ok"
     assert calls == 2
     assert metrics.attempts_finished == ["failed", "success"]
-    assert metrics.retries and metrics.retries[0][0] == "temporary_unavailable"
+    assert metrics.retries == [("temporary_unavailable", 1.5)]
 
 
 @pytest.mark.asyncio
@@ -194,7 +198,7 @@ async def test_execute_sanitizes_busy_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_execute_requeues_rate_limit_related_retry_to_front() -> None:
+async def test_execute_requeues_busy_retry_to_front() -> None:
     limiter = _LimiterStub(
         leases=[_LeaseStub(waited_seconds=0.1)],
         acquire_errors=[ModelBusyError(model="gpt-5-nano", eta_seconds=30.0, queue_position=5)],
@@ -212,6 +216,42 @@ async def test_execute_requeues_rate_limit_related_retry_to_front() -> None:
 
     assert result == "ok"
     assert limiter.retry_to_front_flags == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_execute_requeues_provider_rate_limits_in_normal_queue_order() -> None:
+    first_lease = _LeaseStub(waited_seconds=0.1)
+    second_lease = _LeaseStub(waited_seconds=0.2)
+    limiter = _LimiterStub(leases=[first_lease, second_lease])
+    metrics = _MetricsStub()
+    executor = RateLimitedRetryExecutor(
+        limiter,
+        retry_policy=RetryPolicy(
+            max_attempts=2,
+            initial_backoff_seconds=1.5,
+            jitter_ratio=0.0,
+            rate_limit_local_delay_seconds=0.0,
+        ),
+        metrics=metrics,
+    )
+    calls = 0
+
+    async def operation(client: object, context: Any) -> str:
+        del client, context
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise _RateLimitErrorStub("429")
+        return "ok"
+
+    result = await executor.execute(object(), operation, request=_request())
+
+    assert result == "ok"
+    assert calls == 2
+    assert limiter.retry_to_front_flags == [False, False]
+    assert metrics.retries == [("rate_limited", 0.0)]
+    assert first_lease.completions[0] is not None
+    assert first_lease.completions[0].status == CompletionStatus.RATE_LIMITED
 
 
 @pytest.mark.asyncio
