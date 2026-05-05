@@ -1,6 +1,6 @@
 from importlib.metadata import PackageNotFoundError, version
 
-from .config import ModelLimits, RedisLimiterSettings
+from .config import AdaptivePolicySettings, ModelLimits, RedisLimiterSettings
 from .errors import (
     AcquireTimeoutError,
     ConfigurationMismatchError,
@@ -36,6 +36,7 @@ except PackageNotFoundError:
 
 __all__ = [
     "AcquireTimeoutError",
+    "AdaptivePolicySettings",
     "CompletionFeedback",
     "CompletionStatus",
     "ConfigurationMismatchError",

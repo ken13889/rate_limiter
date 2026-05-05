@@ -128,3 +128,10 @@ class ModelSnapshot:
     next_request_free_in_seconds: float
     next_token_free_in_seconds: float
     next_day_free_in_seconds: float
+    adaptive_target_rpm: float | None = None
+    adaptive_effective_rpm: float | None = None
+    adaptive_cooldown_remaining_seconds: float | None = None
+    adaptive_window_successes: int | None = None
+    adaptive_window_rate_limits: int | None = None
+    adaptive_window_slowdowns: int | None = None
+    adaptive_last_transition_reason: str | None = None
