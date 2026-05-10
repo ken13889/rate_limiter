@@ -172,11 +172,11 @@ def _read_dotenv(path: Path) -> dict[str, str]:
 
 def _env_text(dotenv: dict[str, str], *names: str, default: str | None = None) -> str | None:
     for name in names:
-        value = os.getenv(name)
+        value = dotenv.get(name)
         if value is not None and value.strip():
             return value.strip()
     for name in names:
-        value = dotenv.get(name)
+        value = os.getenv(name)
         if value is not None and value.strip():
             return value.strip()
     return default

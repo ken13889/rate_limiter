@@ -46,6 +46,9 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS = 90.0
 DEFAULT_BUSY_THRESHOLD_SECONDS = 3600.0
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_INITIAL_RPM = 60.0
+DEFAULT_MAX_CONNECTIONS = 64
+DEFAULT_MAX_ACTIVE_JOBS = 64
+DEFAULT_MAX_FRONT_REQUEUES = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +63,9 @@ class ProbeConfig:
     request_timeout_seconds: float
     busy_threshold_seconds: float
     initial_rpm: float
+    max_connections: int
+    max_active_jobs: int
+    max_front_requeues: int
     artifact_root: Path
 
 
@@ -143,11 +149,11 @@ def _read_dotenv(path: Path) -> dict[str, str]:
 
 def _env_text(dotenv: dict[str, str], *names: str, default: str | None = None) -> str | None:
     for name in names:
-        value = os.getenv(name)
+        value = dotenv.get(name)
         if value is not None and value.strip():
             return value.strip()
     for name in names:
-        value = dotenv.get(name)
+        value = os.getenv(name)
         if value is not None and value.strip():
             return value.strip()
     return default
@@ -265,6 +271,17 @@ async def _delete_namespace(redis_client: Any, namespace: str) -> None:
             return
 
 
+async def _cleanup_limiter_namespace(*, limiter: Any, redis_client: Any, namespace: str) -> None:
+    try:
+        await limiter.aclose()
+    except Exception as exc:
+        print(f"warning: failed to close limiter for namespace {namespace}: {exc}", file=sys.stderr)
+    try:
+        await _delete_namespace(redis_client, namespace)
+    except Exception as exc:
+        print(f"warning: failed to delete redis namespace {namespace}: {exc}", file=sys.stderr)
+
+
 def _scenario_specs(config: ProbeConfig) -> list[ScenarioSpec]:
     return [
         ScenarioSpec(
@@ -330,235 +347,258 @@ async def _run_scenario(
         rate_limit_backoff=scenario.settings.rate_limit_backoff,
     )
     limiter = DistributedRateLimiter.redis_from_url(config.redis_url, settings=settings)
-    executor = RateLimitedRetryExecutor(
-        limiter,
-        retry_policy=RetryPolicy(
-            max_attempts=DEFAULT_MAX_ATTEMPTS,
-            max_elapsed_seconds=config.busy_threshold_seconds,
-            initial_backoff_seconds=0.0,
-            jitter_ratio=0.0,
-            rate_limit_local_delay_seconds=0.0,
-        ),
-    )
-    run_dir = config.artifact_root / scenario.name
-    raw_dir = run_dir / "raw_attempts"
-    raw_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        execute_semaphore = asyncio.Semaphore(config.max_active_jobs)
+        executor = RateLimitedRetryExecutor(
+            limiter,
+            retry_policy=RetryPolicy(
+                max_attempts=DEFAULT_MAX_ATTEMPTS,
+                max_elapsed_seconds=config.busy_threshold_seconds,
+                initial_backoff_seconds=0.0,
+                jitter_ratio=0.0,
+                rate_limit_retry_to_front=True,
+                rate_limit_retry_to_front_max_requeues=config.max_front_requeues,
+                rate_limit_local_delay_seconds=0.0,
+            ),
+            attempt_execution_gate=execute_semaphore,
+        )
+        run_dir = config.artifact_root / scenario.name
+        raw_dir = run_dir / "raw_attempts"
+        raw_dir.mkdir(parents=True, exist_ok=True)
 
-    attempt_records: list[AttemptRecord] = []
+        attempt_records: list[AttemptRecord] = []
 
-    async def operation(client: httpx.AsyncClient, context: Any) -> dict[str, Any]:
-        started_at = time.perf_counter()
-        response = await client.post(
-            f"/v1beta/models/{config.model}:generateContent",
-            params={"key": config.api_key},
-            headers={"Content-Type": "application/json"},
-            json={
-                "contents": [
-                    {
-                        "role": "user",
-                        "parts": [{"text": config.prompt}],
-                    }
-                ],
-                "generationConfig": {
-                    "maxOutputTokens": config.max_output_tokens,
-                    "temperature": 0,
+        async def operation(client: httpx.AsyncClient, context: Any) -> dict[str, Any]:
+            started_at = time.perf_counter()
+            response = await client.post(
+                f"/v1beta/models/{config.model}:generateContent",
+                params={"key": config.api_key},
+                headers={"Content-Type": "application/json"},
+                json={
+                    "contents": [
+                        {
+                            "role": "user",
+                            "parts": [{"text": config.prompt}],
+                        }
+                    ],
+                    "generationConfig": {
+                        "maxOutputTokens": config.max_output_tokens,
+                        "temperature": 0,
+                    },
                 },
-            },
-        )
-        payload = _safe_json(response)
-        raw_path = raw_dir / f"{context.limiter_job_id}.json"
-        _write_text(raw_path, _serialize_body(payload))
-        headers = _lowercase_headers(response.headers)
-        duration_seconds = time.perf_counter() - started_at
+            )
+            payload = _safe_json(response)
+            raw_path = raw_dir / f"{context.limiter_job_id}.json"
+            _write_text(raw_path, _serialize_body(payload))
+            headers = _lowercase_headers(response.headers)
+            duration_seconds = time.perf_counter() - started_at
 
-        if response.status_code >= 400:
-            try:
-                response.raise_for_status()
-            except httpx.HTTPStatusError as exc:
-                attempt_records.append(
-                    AttemptRecord(
-                        agent_index=int(context.base_job_id.rsplit("-", 1)[-1]),
-                        base_job_id=context.base_job_id,
-                        limiter_job_id=context.limiter_job_id,
-                        attempt_number=context.attempt_number,
-                        duration_seconds=duration_seconds,
-                        status_code=response.status_code,
-                        ok=False,
-                        retry_after_seconds=retry_executor_module._extract_rate_limit_retry_after_seconds(exc),
-                        response_headers=headers,
-                        input_tokens=None,
-                        output_tokens=None,
-                        total_tokens=None,
-                        text_preview=None,
-                        error_type=type(exc).__name__,
-                        error_message=str(exc),
-                        raw_body_file=str(raw_path),
+            if response.status_code >= 400:
+                try:
+                    response.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    attempt_records.append(
+                        AttemptRecord(
+                            agent_index=int(context.base_job_id.rsplit("-", 1)[-1]),
+                            base_job_id=context.base_job_id,
+                            limiter_job_id=context.limiter_job_id,
+                            attempt_number=context.attempt_number,
+                            duration_seconds=duration_seconds,
+                            status_code=response.status_code,
+                            ok=False,
+                            retry_after_seconds=retry_executor_module._extract_rate_limit_retry_after_seconds(exc),
+                            response_headers=headers,
+                            input_tokens=None,
+                            output_tokens=None,
+                            total_tokens=None,
+                            text_preview=None,
+                            error_type=type(exc).__name__,
+                            error_message=str(exc),
+                            raw_body_file=str(raw_path),
+                        )
                     )
+                    raise
+
+            input_tokens, output_tokens, total_tokens, text = _gemini_success_fields(payload)
+            attempt_records.append(
+                AttemptRecord(
+                    agent_index=int(context.base_job_id.rsplit("-", 1)[-1]),
+                    base_job_id=context.base_job_id,
+                    limiter_job_id=context.limiter_job_id,
+                    attempt_number=context.attempt_number,
+                    duration_seconds=duration_seconds,
+                    status_code=response.status_code,
+                    ok=True,
+                    retry_after_seconds=None,
+                    response_headers=headers,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    total_tokens=total_tokens,
+                    text_preview=_text_preview(text),
+                    error_type=None,
+                    error_message=None,
+                    raw_body_file=str(raw_path),
                 )
-                raise
-
-        input_tokens, output_tokens, total_tokens, text = _gemini_success_fields(payload)
-        attempt_records.append(
-            AttemptRecord(
-                agent_index=int(context.base_job_id.rsplit("-", 1)[-1]),
-                base_job_id=context.base_job_id,
-                limiter_job_id=context.limiter_job_id,
-                attempt_number=context.attempt_number,
-                duration_seconds=duration_seconds,
-                status_code=response.status_code,
-                ok=True,
-                retry_after_seconds=None,
-                response_headers=headers,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                total_tokens=total_tokens,
-                text_preview=_text_preview(text),
-                error_type=None,
-                error_message=None,
-                raw_body_file=str(raw_path),
             )
+            return {
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "total_tokens": total_tokens,
+                "text_preview": _text_preview(text),
+                "provider_elapsed_seconds": duration_seconds,
+            }
+
+        def result_feedback(result: dict[str, Any], context: Any, elapsed_seconds: float) -> CompletionFeedback:
+            del context
+            provider_elapsed_seconds = result.get("provider_elapsed_seconds")
+            effective_elapsed_seconds = (
+                elapsed_seconds
+                if not isinstance(provider_elapsed_seconds, (int, float))
+                else max(0.0, float(provider_elapsed_seconds))
+            )
+            return CompletionFeedback(
+                output_tokens=result.get("output_tokens"),
+                total_tokens=result.get("total_tokens"),
+                elapsed_seconds=effective_elapsed_seconds,
+            )
+
+        async def run_agent(agent_index: int, start_event: asyncio.Event, client: httpx.AsyncClient) -> AgentResult:
+            base_job_id = f"agent-{agent_index:02d}"
+            request = RateLimitedRequest(
+                provider_name="google",
+                model=config.model,
+                limits=scenario.limits,
+                estimated_tokens=config.estimated_tokens,
+                operation_name="generate_content",
+                busy_threshold_seconds=config.busy_threshold_seconds,
+                job_id=base_job_id,
+            )
+            await start_event.wait()
+            started_at = time.perf_counter()
+
+            try:
+                result = await executor.execute(
+                    client,
+                    operation,
+                    request=request,
+                    result_feedback=result_feedback,
+                )
+                attempts = max(
+                    (record.attempt_number for record in attempt_records if record.base_job_id == base_job_id),
+                    default=0,
+                )
+                return AgentResult(
+                    agent_index=agent_index,
+                    base_job_id=base_job_id,
+                    ok=True,
+                    attempts=attempts,
+                    wall_clock_seconds=time.perf_counter() - started_at,
+                    final_text_preview=result.get("text_preview"),
+                    final_total_tokens=result.get("total_tokens"),
+                    error_type=None,
+                    error_message=None,
+                )
+            except Exception as exc:
+                attempts = max(
+                    (record.attempt_number for record in attempt_records if record.base_job_id == base_job_id),
+                    default=0,
+                )
+                return AgentResult(
+                    agent_index=agent_index,
+                    base_job_id=base_job_id,
+                    ok=False,
+                    attempts=attempts,
+                    wall_clock_seconds=time.perf_counter() - started_at,
+                    final_text_preview=None,
+                    final_total_tokens=None,
+                    error_type=type(exc).__name__,
+                    error_message=str(exc),
+                )
+
+        limits = httpx.Limits(
+            max_connections=config.max_connections,
+            max_keepalive_connections=config.max_connections,
         )
-        return {
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "total_tokens": total_tokens,
-            "text_preview": _text_preview(text),
-            "provider_elapsed_seconds": duration_seconds,
-        }
-
-    def result_feedback(result: dict[str, Any], context: Any, elapsed_seconds: float) -> CompletionFeedback:
-        del context
-        provider_elapsed_seconds = result.get("provider_elapsed_seconds")
-        effective_elapsed_seconds = (
-            elapsed_seconds
-            if not isinstance(provider_elapsed_seconds, (int, float))
-            else max(0.0, float(provider_elapsed_seconds))
-        )
-        return CompletionFeedback(
-            output_tokens=result.get("output_tokens"),
-            total_tokens=result.get("total_tokens"),
-            elapsed_seconds=effective_elapsed_seconds,
-        )
-
-    async def run_agent(agent_index: int, start_event: asyncio.Event, client: httpx.AsyncClient) -> AgentResult:
-        base_job_id = f"agent-{agent_index:02d}"
-        request = RateLimitedRequest(
-            provider_name="google",
-            model=config.model,
-            limits=scenario.limits,
-            estimated_tokens=config.estimated_tokens,
-            operation_name="generate_content",
-            busy_threshold_seconds=config.busy_threshold_seconds,
-            job_id=base_job_id,
-        )
-        await start_event.wait()
-        started_at = time.perf_counter()
-
-        try:
-            result = await executor.execute(
-                client,
-                operation,
-                request=request,
-                result_feedback=result_feedback,
-            )
-            attempts = max(
-                (record.attempt_number for record in attempt_records if record.base_job_id == base_job_id),
-                default=0,
-            )
-            return AgentResult(
-                agent_index=agent_index,
-                base_job_id=base_job_id,
-                ok=True,
-                attempts=attempts,
-                wall_clock_seconds=time.perf_counter() - started_at,
-                final_text_preview=result.get("text_preview"),
-                final_total_tokens=result.get("total_tokens"),
-                error_type=None,
-                error_message=None,
-            )
-        except Exception as exc:
-            attempts = max(
-                (record.attempt_number for record in attempt_records if record.base_job_id == base_job_id),
-                default=0,
-            )
-            return AgentResult(
-                agent_index=agent_index,
-                base_job_id=base_job_id,
-                ok=False,
-                attempts=attempts,
-                wall_clock_seconds=time.perf_counter() - started_at,
-                final_text_preview=None,
-                final_total_tokens=None,
-                error_type=type(exc).__name__,
-                error_message=str(exc),
-            )
-
-    limits = httpx.Limits(max_connections=config.agent_count, max_keepalive_connections=config.agent_count)
-    timeout = httpx.Timeout(config.request_timeout_seconds)
-    async with httpx.AsyncClient(base_url=GEMINI_BASE_URL, timeout=timeout, limits=limits, http2=True) as client:
-        start_event = asyncio.Event()
-        tasks = [
-            asyncio.create_task(run_agent(agent_index, start_event, client))
-            for agent_index in range(1, config.agent_count + 1)
-        ]
-        await asyncio.sleep(0)
-        start_event.set()
-        results = await asyncio.gather(*tasks)
-
-    status_code_counts = Counter(
-        str(record.status_code)
-        for record in attempt_records
-        if record.status_code is not None
-    )
-    wall_clock_values = [result.wall_clock_seconds for result in results]
-    summary = ScenarioSummary(
-        scenario=scenario.name,
-        model=config.model,
-        request_count=config.agent_count,
-        success_count=sum(1 for result in results if result.ok),
-        failed_count=sum(1 for result in results if not result.ok),
-        total_attempts=len(attempt_records),
-        rate_limited_attempts=sum(1 for record in attempt_records if record.status_code == 429),
-        retry_hint_count=sum(1 for record in attempt_records if record.retry_after_seconds is not None),
-        max_attempts_per_job=max((result.attempts for result in results), default=0),
-        average_attempts_per_job=float(statistics.fmean([float(result.attempts) for result in results])),
-        average_wall_clock_seconds=_average(wall_clock_values),
-        p95_wall_clock_seconds=_percentile(wall_clock_values, 0.95),
-        attempt_status_code_counts=dict(status_code_counts),
-        artifact_dir=str(run_dir),
-    )
-
-    _write_json(run_dir / "attempts.json", [asdict(record) for record in attempt_records])
-    _write_json(run_dir / "agent_results.json", [asdict(result) for result in results])
-    _write_json(run_dir / "summary.json", asdict(summary))
-    _write_text(
-        run_dir / "summary.md",
-        "\n".join(
-            [
-                f"# Gemini Retry Probe: {scenario.name}",
-                "",
-                f"- Model: {config.model}",
-                f"- Requests: {config.agent_count}",
-                f"- Success: {summary.success_count}",
-                f"- Failed: {summary.failed_count}",
-                f"- Total attempts: {summary.total_attempts}",
-                f"- 429 attempts: {summary.rate_limited_attempts}",
-                f"- Retry-hint attempts: {summary.retry_hint_count}",
-                f"- Max attempts/job: {summary.max_attempts_per_job}",
-                f"- Status codes: {json.dumps(summary.attempt_status_code_counts, sort_keys=True)}",
+        timeout = httpx.Timeout(config.request_timeout_seconds)
+        async with httpx.AsyncClient(base_url=GEMINI_BASE_URL, timeout=timeout, limits=limits, http2=True) as client:
+            start_event = asyncio.Event()
+            tasks = [
+                asyncio.create_task(run_agent(agent_index, start_event, client))
+                for agent_index in range(1, config.agent_count + 1)
             ]
-        ),
-    )
+            await asyncio.sleep(0)
+            start_event.set()
+            results = await asyncio.gather(*tasks)
 
-    print(json.dumps(asdict(summary), indent=2))
+        status_code_counts = Counter(
+            str(record.status_code)
+            for record in attempt_records
+            if record.status_code is not None
+        )
+        wall_clock_values = [result.wall_clock_seconds for result in results]
+        summary = ScenarioSummary(
+            scenario=scenario.name,
+            model=config.model,
+            request_count=config.agent_count,
+            success_count=sum(1 for result in results if result.ok),
+            failed_count=sum(1 for result in results if not result.ok),
+            total_attempts=len(attempt_records),
+            rate_limited_attempts=sum(1 for record in attempt_records if record.status_code == 429),
+            retry_hint_count=sum(1 for record in attempt_records if record.retry_after_seconds is not None),
+            max_attempts_per_job=max((result.attempts for result in results), default=0),
+            average_attempts_per_job=float(statistics.fmean([float(result.attempts) for result in results])),
+            average_wall_clock_seconds=_average(wall_clock_values),
+            p95_wall_clock_seconds=_percentile(wall_clock_values, 0.95),
+            attempt_status_code_counts=dict(status_code_counts),
+            artifact_dir=str(run_dir),
+        )
 
-    await limiter.aclose()
-    await _delete_namespace(redis_client, namespace)
-    return summary
+        _write_json(run_dir / "attempts.json", [asdict(record) for record in attempt_records])
+        _write_json(run_dir / "agent_results.json", [asdict(result) for result in results])
+        _write_json(run_dir / "summary.json", asdict(summary))
+        _write_text(
+            run_dir / "summary.md",
+            "\n".join(
+                [
+                    f"# Gemini Retry Probe: {scenario.name}",
+                    "",
+                    f"- Model: {config.model}",
+                    f"- Requests: {config.agent_count}",
+                    f"- Success: {summary.success_count}",
+                    f"- Failed: {summary.failed_count}",
+                    f"- Total attempts: {summary.total_attempts}",
+                    f"- 429 attempts: {summary.rate_limited_attempts}",
+                    f"- Retry-hint attempts: {summary.retry_hint_count}",
+                    f"- Max attempts/job: {summary.max_attempts_per_job}",
+                    f"- Status codes: {json.dumps(summary.attempt_status_code_counts, sort_keys=True)}",
+                ]
+            ),
+        )
+
+        print(json.dumps(asdict(summary), indent=2))
+        return summary
+    finally:
+        await _cleanup_limiter_namespace(limiter=limiter, redis_client=redis_client, namespace=namespace)
 
 
 def _build_config(args: argparse.Namespace) -> ProbeConfig:
     dotenv = _read_dotenv(ROOT / ".env")
+    if args.agent_count <= 0:
+        raise ValueError("--agent-count must be > 0")
+    if args.max_output_tokens <= 0:
+        raise ValueError("--max-output-tokens must be > 0")
+    if args.request_timeout_seconds <= 0:
+        raise ValueError("--request-timeout-seconds must be > 0")
+    if args.busy_threshold_seconds <= 0:
+        raise ValueError("--busy-threshold-seconds must be > 0")
+    if args.initial_rpm <= 0:
+        raise ValueError("--initial-rpm must be > 0")
+    if args.max_connections <= 0:
+        raise ValueError("--max-connections must be > 0")
+    if args.max_active_jobs <= 0:
+        raise ValueError("--max-active-jobs must be > 0")
+    if args.max_front_requeues < 0:
+        raise ValueError("--max-front-requeues must be >= 0")
     api_key = _env_text(dotenv, "GOOGLE_API_KEY")
     if api_key is None:
         raise ValueError("GOOGLE_API_KEY was not found in the environment or .env")
@@ -590,6 +630,9 @@ def _build_config(args: argparse.Namespace) -> ProbeConfig:
         request_timeout_seconds=args.request_timeout_seconds,
         busy_threshold_seconds=args.busy_threshold_seconds,
         initial_rpm=args.initial_rpm,
+        max_connections=max(1, min(args.max_connections, args.agent_count)),
+        max_active_jobs=max(1, min(args.max_active_jobs, args.agent_count)),
+        max_front_requeues=max(0, args.max_front_requeues),
         artifact_root=artifact_root,
     )
 
@@ -610,6 +653,9 @@ def _build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--request-timeout-seconds", type=float, default=DEFAULT_REQUEST_TIMEOUT_SECONDS)
     parser.add_argument("--busy-threshold-seconds", type=float, default=DEFAULT_BUSY_THRESHOLD_SECONDS)
     parser.add_argument("--initial-rpm", type=float, default=DEFAULT_INITIAL_RPM)
+    parser.add_argument("--max-connections", type=int, default=DEFAULT_MAX_CONNECTIONS)
+    parser.add_argument("--max-active-jobs", type=int, default=DEFAULT_MAX_ACTIVE_JOBS)
+    parser.add_argument("--max-front-requeues", type=int, default=DEFAULT_MAX_FRONT_REQUEUES)
     parser.add_argument("--redis-url", default=None)
     parser.add_argument("--output-dir", default=None)
     return parser
@@ -655,7 +701,7 @@ async def _main_async(args: argparse.Namespace) -> int:
                 ]
             ),
         )
-        return 0
+        return 0 if all(summary.failed_count == 0 for summary in summaries) else 1
     finally:
         await redis_client.aclose()
 

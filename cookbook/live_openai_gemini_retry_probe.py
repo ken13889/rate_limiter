@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import math
 import os
@@ -62,6 +63,8 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS = 120.0
 DEFAULT_BUSY_THRESHOLD_SECONDS = 3600.0
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_INITIAL_RPM = 1000.0
+DEFAULT_MAX_ACTIVE_JOBS = 256
+DEFAULT_MAX_FRONT_REQUEUES = 1
 INTERESTING_HEADER_TOKENS = (
     "retry",
     "rate",
@@ -94,6 +97,8 @@ class ProbeConfig:
     busy_threshold_seconds: float
     max_attempts: int
     initial_rpm: float
+    max_active_jobs: int
+    max_front_requeues: int
     artifact_root: Path
     openai: ProviderConfig
     gemini: ProviderConfig
@@ -158,6 +163,7 @@ class ProviderSummary:
     p95_attempt_duration_seconds: float | None
     average_total_tokens: float | None
     p95_total_tokens: float | None
+    attempt_number_counts: dict[str, int]
     attempt_status_code_counts: dict[str, int]
     error_type_counts: dict[str, int]
     interesting_header_name_counts: dict[str, int]
@@ -171,7 +177,40 @@ class CombinedSummary:
     total_success_count: int
     total_failed_count: int
     artifact_dir: str
+    final_limiter_snapshots: dict[str, dict[str, Any] | None]
     providers: dict[str, ProviderSummary]
+
+
+def _effective_probe_config(config: ProbeConfig) -> dict[str, Any]:
+    return {
+        "agent_count": config.agent_count,
+        "request_timeout_seconds": config.request_timeout_seconds,
+        "busy_threshold_seconds": config.busy_threshold_seconds,
+        "max_attempts": config.max_attempts,
+        "initial_rpm": config.initial_rpm,
+        "max_active_jobs": config.max_active_jobs,
+        "max_front_requeues": config.max_front_requeues,
+        "redis_url": config.redis_url,
+        "artifact_root": str(config.artifact_root),
+        "providers": {
+            config.openai.name: {
+                "provider_name": config.openai.provider_name,
+                "model": config.openai.model,
+                "operation_name": config.openai.operation_name,
+                "prompt": config.openai.prompt,
+                "max_output_tokens": config.openai.max_output_tokens,
+                "estimated_tokens": config.openai.estimated_tokens,
+            },
+            config.gemini.name: {
+                "provider_name": config.gemini.provider_name,
+                "model": config.gemini.model,
+                "operation_name": config.gemini.operation_name,
+                "prompt": config.gemini.prompt,
+                "max_output_tokens": config.gemini.max_output_tokens,
+                "estimated_tokens": config.gemini.estimated_tokens,
+            },
+        },
+    }
 
 
 def _read_dotenv(path: Path) -> dict[str, str]:
@@ -196,11 +235,11 @@ def _read_dotenv(path: Path) -> dict[str, str]:
 
 def _env_text(dotenv: Mapping[str, str], *names: str, default: str | None = None) -> str | None:
     for name in names:
-        value = os.getenv(name)
+        value = dotenv.get(name)
         if value is not None and value.strip():
             return value.strip()
     for name in names:
-        value = dotenv.get(name)
+        value = os.getenv(name)
         if value is not None and value.strip():
             return value.strip()
     return default
@@ -303,10 +342,20 @@ def _safe_response_payload(response: Any) -> Any:
         return None
     json_method = getattr(response, "json", None)
     if callable(json_method):
-        try:
-            return json_method()
-        except Exception:
-            pass
+        if inspect.iscoroutinefunction(json_method):
+            json_method = None
+        if json_method is not None:
+            try:
+                payload = json_method()
+            except Exception:
+                payload = None
+            if payload is not None:
+                if inspect.isawaitable(payload):
+                    close = getattr(payload, "close", None)
+                    if callable(close):
+                        close()
+                else:
+                    return payload
     text = getattr(response, "text", None)
     if isinstance(text, str) and text:
         return {"raw_text": text}
@@ -478,6 +527,31 @@ async def _delete_namespace(redis_client: Any, namespace: str) -> None:
             return
 
 
+async def _cleanup_limiter_namespace(*, limiter: Any, redis_client: Any, namespace: str) -> None:
+    try:
+        await limiter.aclose()
+    except Exception as exc:
+        print(f"warning: failed to close limiter for namespace {namespace}: {exc}", file=sys.stderr)
+    try:
+        await _delete_namespace(redis_client, namespace)
+    except Exception as exc:
+        print(f"warning: failed to delete redis namespace {namespace}: {exc}", file=sys.stderr)
+
+
+async def _best_effort_aclose(resource: Any, *, name: str) -> None:
+    try:
+        await resource.aclose()
+    except Exception as exc:
+        print(f"warning: failed to close {name}: {exc}", file=sys.stderr)
+
+
+async def _best_effort_close(resource: Any, *, name: str) -> None:
+    try:
+        await resource.close()
+    except Exception as exc:
+        print(f"warning: failed to close {name}: {exc}", file=sys.stderr)
+
+
 def _result_feedback(result: dict[str, Any], context: Any, elapsed_seconds: float) -> CompletionFeedback:
     provider_elapsed_seconds = result.get("provider_elapsed_seconds")
     effective_elapsed_seconds = (
@@ -514,6 +588,7 @@ def _provider_summaries(
             for record in provider_attempts
             if record.status_code is not None
         )
+        attempt_number_counts = Counter(str(record.attempt_number) for record in provider_attempts)
         error_type_counts = Counter(
             result.error_type
             for result in provider_results
@@ -560,6 +635,7 @@ def _provider_summaries(
             p95_attempt_duration_seconds=_percentile(attempt_duration_values, 0.95),
             average_total_tokens=_average(total_token_values),
             p95_total_tokens=_percentile(total_token_values, 0.95),
+            attempt_number_counts=dict(attempt_number_counts),
             attempt_status_code_counts=dict(status_code_counts),
             error_type_counts=dict(error_type_counts),
             interesting_header_name_counts=dict(header_name_counts),
@@ -594,6 +670,7 @@ async def _run_probe(config: ProbeConfig, redis_client: Any) -> CombinedSummary:
         ),
     )
     limiter = DistributedRateLimiter.redis_from_url(config.redis_url, settings=settings)
+    execute_semaphore = asyncio.Semaphore(config.max_active_jobs)
     executor = RateLimitedRetryExecutor(
         limiter,
         retry_policy=RetryPolicy(
@@ -601,8 +678,11 @@ async def _run_probe(config: ProbeConfig, redis_client: Any) -> CombinedSummary:
             max_elapsed_seconds=config.busy_threshold_seconds,
             initial_backoff_seconds=0.0,
             jitter_ratio=0.0,
+            rate_limit_retry_to_front=True,
+            rate_limit_retry_to_front_max_requeues=config.max_front_requeues,
             rate_limit_local_delay_seconds=0.0,
         ),
+        attempt_execution_gate=execute_semaphore,
     )
 
     def classify_exception(exc: BaseException, context: Any) -> RetryDecision:
@@ -615,6 +695,7 @@ async def _run_probe(config: ProbeConfig, redis_client: Any) -> CombinedSummary:
         return default_exception_classifier(exc, context)
 
     run_dir = config.artifact_root
+    _write_json(run_dir / "run_config.json", _effective_probe_config(config))
     provider_raw_dirs = {
         config.openai.name: run_dir / config.openai.name / "raw_attempts",
         config.gemini.name: run_dir / config.gemini.name / "raw_attempts",
@@ -868,81 +949,110 @@ async def _run_probe(config: ProbeConfig, redis_client: Any) -> CombinedSummary:
             )
 
     try:
-        start_event = asyncio.Event()
-        tasks: list[asyncio.Task[AgentResult]] = []
-        for agent_index in range(1, config.agent_count + 1):
-            for provider in providers:
-                tasks.append(asyncio.create_task(run_agent(provider, agent_index, start_event)))
-        await asyncio.sleep(0)
-        start_event.set()
-        agent_results = await asyncio.gather(*tasks)
+        try:
+            start_event = asyncio.Event()
+            tasks: list[asyncio.Task[AgentResult]] = []
+            for agent_index in range(1, config.agent_count + 1):
+                for provider in providers:
+                    tasks.append(asyncio.create_task(run_agent(provider, agent_index, start_event)))
+            await asyncio.sleep(0)
+            start_event.set()
+            agent_results = await asyncio.gather(*tasks)
+        finally:
+            await _best_effort_close(openai_client, name="openai client")
+            await _best_effort_aclose(gemini_owner.aio, name="gemini aio client")
+
+        elapsed_seconds = time.perf_counter() - started_at
+        final_limiter_snapshots: dict[str, dict[str, Any] | None] = {}
+        for provider in providers:
+            try:
+                snapshot = await limiter.snapshot(model=provider.model)
+                final_limiter_snapshots[provider.name] = asdict(snapshot)
+            except Exception:
+                final_limiter_snapshots[provider.name] = None
+
+        summaries = _provider_summaries(
+            config=config,
+            run_dir=run_dir,
+            attempt_records=attempt_records,
+            agent_results=agent_results,
+        )
+        combined = CombinedSummary(
+            elapsed_seconds=elapsed_seconds,
+            total_jobs=len(agent_results),
+            total_success_count=sum(1 for result in agent_results if result.ok),
+            total_failed_count=sum(1 for result in agent_results if not result.ok),
+            artifact_dir=str(run_dir),
+            final_limiter_snapshots=final_limiter_snapshots,
+            providers=summaries,
+        )
+
+        _write_json(run_dir / "attempts.json", [asdict(record) for record in attempt_records])
+        _write_json(run_dir / "agent_results.json", [asdict(result) for result in agent_results])
+        _write_json(run_dir / "summary.json", asdict(combined))
+        _write_text(
+            run_dir / "summary.md",
+            "\n".join(
+                [
+                    "# OpenAI + Gemini Retry Probe Summary",
+                    "",
+                    f"- Total jobs: {combined.total_jobs}",
+                    f"- Total success: {combined.total_success_count}",
+                    f"- Total failed: {combined.total_failed_count}",
+                    f"- Elapsed seconds: {combined.elapsed_seconds}",
+                    "",
+                ]
+                + [
+                    line
+                    for provider_name, summary in summaries.items()
+                    for line in (
+                        f"## {provider_name}",
+                        "",
+                        f"- Model: {summary.model}",
+                        f"- Requests: {summary.request_count}",
+                        f"- Success: {summary.success_count}",
+                        f"- Failed: {summary.failed_count}",
+                        f"- Total attempts: {summary.total_attempts}",
+                        f"- 429 attempts: {summary.rate_limited_attempts}",
+                        f"- Retry-hint attempts: {summary.retry_hint_count}",
+                        f"- Success wait-hint attempts: {summary.success_wait_hint_count}",
+                        f"- Max attempts/job: {summary.max_attempts_per_job}",
+                        f"- Attempt number distribution: {json.dumps(summary.attempt_number_counts, sort_keys=True)}",
+                        f"- Status codes: {json.dumps(summary.attempt_status_code_counts, sort_keys=True)}",
+                        f"- Error types: {json.dumps(summary.error_type_counts, sort_keys=True)}",
+                        f"- Final limiter snapshot: {json.dumps(combined.final_limiter_snapshots.get(provider_name), sort_keys=True)}",
+                        "",
+                    )
+                ],
+            ),
+        )
+
+        print(json.dumps(asdict(combined), indent=2))
+        return combined
     finally:
-        await openai_client.close()
-        await gemini_owner.aio.aclose()
-
-    elapsed_seconds = time.perf_counter() - started_at
-    summaries = _provider_summaries(
-        config=config,
-        run_dir=run_dir,
-        attempt_records=attempt_records,
-        agent_results=agent_results,
-    )
-    combined = CombinedSummary(
-        elapsed_seconds=elapsed_seconds,
-        total_jobs=len(agent_results),
-        total_success_count=sum(1 for result in agent_results if result.ok),
-        total_failed_count=sum(1 for result in agent_results if not result.ok),
-        artifact_dir=str(run_dir),
-        providers=summaries,
-    )
-
-    _write_json(run_dir / "attempts.json", [asdict(record) for record in attempt_records])
-    _write_json(run_dir / "agent_results.json", [asdict(result) for result in agent_results])
-    _write_json(run_dir / "summary.json", asdict(combined))
-    _write_text(
-        run_dir / "summary.md",
-        "\n".join(
-            [
-                "# OpenAI + Gemini Retry Probe Summary",
-                "",
-                f"- Total jobs: {combined.total_jobs}",
-                f"- Total success: {combined.total_success_count}",
-                f"- Total failed: {combined.total_failed_count}",
-                f"- Elapsed seconds: {combined.elapsed_seconds}",
-                "",
-            ]
-            + [
-                line
-                for provider_name, summary in summaries.items()
-                for line in (
-                    f"## {provider_name}",
-                    "",
-                    f"- Model: {summary.model}",
-                    f"- Requests: {summary.request_count}",
-                    f"- Success: {summary.success_count}",
-                    f"- Failed: {summary.failed_count}",
-                    f"- Total attempts: {summary.total_attempts}",
-                    f"- 429 attempts: {summary.rate_limited_attempts}",
-                    f"- Retry-hint attempts: {summary.retry_hint_count}",
-                    f"- Success wait-hint attempts: {summary.success_wait_hint_count}",
-                    f"- Max attempts/job: {summary.max_attempts_per_job}",
-                    f"- Status codes: {json.dumps(summary.attempt_status_code_counts, sort_keys=True)}",
-                    f"- Error types: {json.dumps(summary.error_type_counts, sort_keys=True)}",
-                    "",
-                )
-            ],
-        ),
-    )
-
-    print(json.dumps(asdict(combined), indent=2))
-
-    await limiter.aclose()
-    await _delete_namespace(redis_client, namespace)
-    return combined
+        await _cleanup_limiter_namespace(limiter=limiter, redis_client=redis_client, namespace=namespace)
 
 
 def _build_config(args: argparse.Namespace) -> ProbeConfig:
     dotenv = _read_dotenv(ROOT / ".env")
+    if args.agent_count <= 0:
+        raise ValueError("--agent-count must be > 0")
+    if args.openai_max_output_tokens <= 0:
+        raise ValueError("--openai-max-output-tokens must be > 0")
+    if args.gemini_max_output_tokens <= 0:
+        raise ValueError("--gemini-max-output-tokens must be > 0")
+    if args.request_timeout_seconds <= 0:
+        raise ValueError("--request-timeout-seconds must be > 0")
+    if args.busy_threshold_seconds <= 0:
+        raise ValueError("--busy-threshold-seconds must be > 0")
+    if args.max_attempts <= 0:
+        raise ValueError("--max-attempts must be > 0")
+    if args.initial_rpm <= 0:
+        raise ValueError("--initial-rpm must be > 0")
+    if args.max_active_jobs <= 0:
+        raise ValueError("--max-active-jobs must be > 0")
+    if args.max_front_requeues < 0:
+        raise ValueError("--max-front-requeues must be >= 0")
     openai_api_key = _env_text(dotenv, "OPENAI_API_KEY")
     if openai_api_key is None:
         raise ValueError("OPENAI_API_KEY was not found in the environment or .env")
@@ -985,6 +1095,8 @@ def _build_config(args: argparse.Namespace) -> ProbeConfig:
         busy_threshold_seconds=args.busy_threshold_seconds,
         max_attempts=args.max_attempts,
         initial_rpm=args.initial_rpm,
+        max_active_jobs=max(1, min(args.max_active_jobs, args.agent_count * 2)),
+        max_front_requeues=max(0, args.max_front_requeues),
         artifact_root=artifact_root,
         openai=ProviderConfig(
             name="openai",
@@ -1020,6 +1132,8 @@ def _build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--busy-threshold-seconds", type=float, default=DEFAULT_BUSY_THRESHOLD_SECONDS)
     parser.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
     parser.add_argument("--initial-rpm", type=float, default=DEFAULT_INITIAL_RPM)
+    parser.add_argument("--max-active-jobs", type=int, default=DEFAULT_MAX_ACTIVE_JOBS)
+    parser.add_argument("--max-front-requeues", type=int, default=DEFAULT_MAX_FRONT_REQUEUES)
     parser.add_argument("--redis-url", default=None)
     parser.add_argument("--output-dir", default=None)
     return parser
@@ -1031,8 +1145,8 @@ async def _main_async(args: argparse.Namespace) -> int:
     redis_client = redis_asyncio.from_url(config.redis_url, decode_responses=True)
     try:
         await redis_client.ping()
-        await _run_probe(config, redis_client)
-        return 0
+        summary = await _run_probe(config, redis_client)
+        return 0 if summary.total_failed_count == 0 else 1
     finally:
         await redis_client.aclose()
 

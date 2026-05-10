@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
 import pytest
@@ -47,6 +49,7 @@ class _LimiterStub:
     job_ids: list[str] = field(default_factory=list)
     retry_to_front_flags: list[bool] = field(default_factory=list)
     timeouts: list[float | None] = field(default_factory=list)
+    on_acquire: Callable[[], None] | None = None
 
     async def acquire(
         self,
@@ -62,6 +65,8 @@ class _LimiterStub:
     ) -> _LeaseStub:
         del model, limits, estimated_tokens, priority, busy_threshold_seconds
         self.acquire_calls += 1
+        if self.on_acquire is not None:
+            self.on_acquire()
         self.retry_to_front_flags.append(retry_to_front)
         self.timeouts.append(timeout)
         if self.acquire_errors:
@@ -117,6 +122,25 @@ class _MetricsStub(NoOpRetryMetrics):
     ) -> None:
         del provider, model, operation, duration_seconds, wait_seconds
         self.attempts_finished.append(outcome)
+
+
+@dataclass(slots=True)
+class _AttemptExecutionGateStub:
+    active: int = 0
+    enter_count: int = 0
+    exit_count: int = 0
+    events: list[str] = field(default_factory=list)
+
+    async def __aenter__(self) -> None:
+        self.enter_count += 1
+        self.active += 1
+        self.events.append(f"enter-{self.enter_count}")
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.exit_count += 1
+        self.active -= 1
+        self.events.append(f"exit-{self.exit_count}")
 
 
 def _request() -> RateLimitedRequest:
@@ -241,6 +265,43 @@ def test_default_result_feedback_extracts_openai_success_wait_hint() -> None:
     assert feedback.rate_limit_retry_after_seconds == pytest.approx(0.012)
 
 
+def test_default_exception_feedback_interprets_large_reset_header_as_absolute_timestamp() -> None:
+    reset_at = int(datetime.now(timezone.utc).timestamp()) + 7
+    response = _ResponseStub(
+        status_code=429,
+        headers={"x-ratelimit-reset-requests": str(reset_at)},
+    )
+
+    feedback = default_exception_feedback(
+        _HTTPStatusErrorStub(response),
+        _attempt_context(),
+        0.5,
+        _rate_limited_decision(),
+    )
+
+    assert feedback.status == CompletionStatus.RATE_LIMITED
+    assert feedback.rate_limit_retry_after_seconds is not None
+    assert 5.0 <= feedback.rate_limit_retry_after_seconds <= 7.5
+
+
+def test_default_result_feedback_interprets_large_reset_header_as_absolute_timestamp() -> None:
+    reset_at = int(datetime.now(timezone.utc).timestamp()) + 7
+
+    feedback = default_result_feedback(
+        {
+            "response_headers": {
+                "x-ratelimit-reset-requests": str(reset_at),
+            }
+        },
+        _attempt_context(),
+        0.5,
+    )
+
+    assert feedback.status == CompletionStatus.SUCCESS
+    assert feedback.rate_limit_retry_after_seconds is not None
+    assert 5.0 <= feedback.rate_limit_retry_after_seconds <= 7.5
+
+
 @pytest.mark.asyncio
 async def test_execute_retries_transient_provider_error_then_succeeds() -> None:
     limiter = _LimiterStub(leases=[_LeaseStub(waited_seconds=1.0), _LeaseStub(waited_seconds=0.5)])
@@ -266,6 +327,49 @@ async def test_execute_retries_transient_provider_error_then_succeeds() -> None:
     assert calls == 2
     assert metrics.attempts_finished == ["failed", "success"]
     assert metrics.retries == [("temporary_unavailable", 1.5)]
+
+
+@pytest.mark.asyncio
+async def test_execute_retries_network_errno_os_error_then_succeeds() -> None:
+    limiter = _LimiterStub(leases=[_LeaseStub(waited_seconds=0.0), _LeaseStub(waited_seconds=0.0)])
+    executor = RateLimitedRetryExecutor(
+        limiter,
+        retry_policy=RetryPolicy(max_attempts=2, initial_backoff_seconds=0.0),
+    )
+    calls = 0
+
+    async def operation(client: object, context: Any) -> str:
+        del client, context
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError(errno.ECONNRESET, "connection reset by peer")
+        return "ok"
+
+    result = await executor.execute(object(), operation, request=_request())
+
+    assert result == "ok"
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_execute_does_not_retry_non_network_os_error() -> None:
+    limiter = _LimiterStub(leases=[_LeaseStub(waited_seconds=0.0), _LeaseStub(waited_seconds=0.0)])
+    executor = RateLimitedRetryExecutor(
+        limiter,
+        retry_policy=RetryPolicy(max_attempts=2, initial_backoff_seconds=0.0),
+    )
+
+    async def operation(client: object, context: Any) -> str:
+        del client, context
+        raise OSError(errno.EMFILE, "too many open files")
+
+    with pytest.raises(UserVisibleError) as exc_info:
+        await executor.execute(object(), operation, request=_request())
+
+    assert limiter.acquire_calls == 1
+    assert exc_info.value.code == "request_failed"
+    assert exc_info.value.retryable is False
 
 
 @pytest.mark.asyncio
@@ -416,6 +520,82 @@ async def test_execute_attaches_provider_retry_after_to_rate_limited_feedback() 
 
 
 @pytest.mark.asyncio
+async def test_execute_rate_limited_retry_releases_attempt_execution_gate_and_requeues_to_front() -> None:
+    first_lease = _LeaseStub(waited_seconds=0.1)
+    second_lease = _LeaseStub(waited_seconds=0.2)
+    execution_gate = _AttemptExecutionGateStub()
+    acquire_gate_states: list[int] = []
+
+    def observe_acquire() -> None:
+        acquire_gate_states.append(execution_gate.active)
+
+    limiter = _LimiterStub(
+        leases=[first_lease, second_lease],
+        on_acquire=observe_acquire,
+    )
+    executor = RateLimitedRetryExecutor(
+        limiter,
+        retry_policy=RetryPolicy(
+            max_attempts=2,
+            initial_backoff_seconds=0.0,
+            rate_limit_retry_to_front=True,
+            rate_limit_local_delay_seconds=0.0,
+        ),
+        attempt_execution_gate=execution_gate,
+    )
+    calls = 0
+
+    async def operation(client: object, context: Any) -> str:
+        del client, context
+        nonlocal calls
+        assert execution_gate.active == 1
+        calls += 1
+        if calls == 1:
+            raise _RateLimitErrorStub("429")
+        return "ok"
+
+    result = await executor.execute(object(), operation, request=_request())
+
+    assert result == "ok"
+    assert calls == 2
+    assert limiter.retry_to_front_flags == [False, True]
+    assert acquire_gate_states == [1, 1]
+    assert execution_gate.events == ["enter-1", "exit-1", "enter-2", "exit-2"]
+    assert execution_gate.active == 0
+
+
+@pytest.mark.asyncio
+async def test_execute_rate_limited_retry_caps_front_requeues() -> None:
+    leases = [_LeaseStub(waited_seconds=0.1), _LeaseStub(waited_seconds=0.2), _LeaseStub(waited_seconds=0.3)]
+    limiter = _LimiterStub(leases=leases)
+    executor = RateLimitedRetryExecutor(
+        limiter,
+        retry_policy=RetryPolicy(
+            max_attempts=3,
+            initial_backoff_seconds=0.0,
+            rate_limit_retry_to_front=True,
+            rate_limit_retry_to_front_max_requeues=1,
+            rate_limit_local_delay_seconds=0.0,
+        ),
+    )
+    calls = 0
+
+    async def operation(client: object, context: Any) -> str:
+        del client, context
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise _RateLimitErrorStub("429")
+        return "ok"
+
+    result = await executor.execute(object(), operation, request=_request())
+
+    assert result == "ok"
+    assert calls == 3
+    assert limiter.retry_to_front_flags == [False, True, False]
+
+
+@pytest.mark.asyncio
 async def test_execute_attaches_openai_success_wait_hint_to_feedback() -> None:
     lease = _LeaseStub(waited_seconds=0.1)
     limiter = _LimiterStub(leases=[lease])
@@ -561,6 +741,38 @@ async def test_execute_does_not_retry_when_finalize_fails_after_success() -> Non
 
 
 @pytest.mark.asyncio
+async def test_execute_raises_sanitized_error_when_failure_cleanup_fails() -> None:
+    limiter = _LimiterStub(
+        leases=[
+            _LeaseStub(
+                waited_seconds=0.0,
+                complete_errors=[ConnectionError("cleanup socket reset with internal host")],
+            )
+        ]
+    )
+    metrics = _MetricsStub()
+    executor = RateLimitedRetryExecutor(
+        limiter,
+        retry_policy=RetryPolicy(max_attempts=3, initial_backoff_seconds=0.0),
+        metrics=metrics,
+    )
+
+    async def operation(client: object, context: Any) -> str:
+        del client, context
+        raise ConnectionError("provider socket reset")
+
+    with pytest.raises(UserVisibleError) as exc_info:
+        await executor.execute(object(), operation, request=_request())
+
+    assert limiter.acquire_calls == 1
+    assert metrics.retries == []
+    assert metrics.attempts_finished == ["failed"]
+    assert exc_info.value.retryable is False
+    assert exc_info.value.code == "internal_finalization_failure"
+    assert "internal host" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
 async def test_execute_stream_retries_before_first_chunk() -> None:
     limiter = _LimiterStub(leases=[_LeaseStub(waited_seconds=0.2), _LeaseStub(waited_seconds=0.1)])
     executor = RateLimitedRetryExecutor(
@@ -614,6 +826,39 @@ async def test_execute_stream_does_not_retry_after_partial_output() -> None:
     with pytest.raises(StreamInterruptedError) as exc_info:
         await iterator.__anext__()
     assert "socket reset" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_execute_stream_releases_lease_when_consumer_stops_early() -> None:
+    lease = _LeaseStub(waited_seconds=0.2)
+    metrics = _MetricsStub()
+    limiter = _LimiterStub(leases=[lease])
+    executor = RateLimitedRetryExecutor(
+        limiter,
+        retry_policy=RetryPolicy(max_attempts=1, initial_backoff_seconds=0.0),
+        metrics=metrics,
+    )
+
+    async def operation(client: object, context: Any) -> AsyncIterator[str]:
+        del client, context
+
+        async def _gen() -> AsyncIterator[str]:
+            yield "a"
+            await asyncio.sleep(0)
+            yield "b"
+
+        return _gen()
+
+    stream = await executor.execute_stream(object(), operation, request=_request())
+
+    iterator = stream.__aiter__()
+    assert await iterator.__anext__() == "a"
+    await stream.aclose()
+
+    assert lease.completions
+    assert lease.completions[0] is not None
+    assert lease.completions[0].status == CompletionStatus.ERROR
+    assert metrics.jobs_finished == ["cancelled"]
 
 
 @pytest.mark.asyncio
@@ -683,7 +928,7 @@ async def test_execute_stream_background_consumption_finishes_job_once() -> None
 
     stream = await executor.execute_stream(object(), operation, request=_request())
 
-    assert metrics.jobs_started == [("openai", "gpt-5-nano", "chat_completion")]
+    assert metrics.jobs_started == []
     assert metrics.jobs_finished == []
 
     async def _consume() -> list[str]:
@@ -691,6 +936,7 @@ async def test_execute_stream_background_consumption_finishes_job_once() -> None
 
     task = asyncio.create_task(_consume())
     assert await task == ["a", "b"]
+    assert metrics.jobs_started == [("openai", "gpt-5-nano", "chat_completion")]
     assert metrics.jobs_finished == ["success"]
 
 
@@ -715,7 +961,7 @@ async def test_execute_stream_background_consumption_failure_finishes_job_once()
 
     stream = await executor.execute_stream(object(), operation, request=_request())
 
-    assert metrics.jobs_started == [("openai", "gpt-5-nano", "chat_completion")]
+    assert metrics.jobs_started == []
     assert metrics.jobs_finished == []
 
     async def _consume() -> list[str]:
@@ -727,7 +973,33 @@ async def test_execute_stream_background_consumption_failure_finishes_job_once()
     task = asyncio.create_task(_consume())
     with pytest.raises(StreamInterruptedError):
         await task
+    assert metrics.jobs_started == [("openai", "gpt-5-nano", "chat_completion")]
     assert metrics.jobs_finished == ["failed"]
+
+
+@pytest.mark.asyncio
+async def test_execute_stream_never_started_does_not_emit_job_metrics() -> None:
+    limiter = _LimiterStub(leases=[_LeaseStub(waited_seconds=0.2)])
+    metrics = _MetricsStub()
+    executor = RateLimitedRetryExecutor(
+        limiter,
+        retry_policy=RetryPolicy(max_attempts=1, initial_backoff_seconds=0.0),
+        metrics=metrics,
+    )
+
+    async def operation(client: object, context: Any) -> AsyncIterator[str]:
+        del client, context
+
+        async def _gen() -> AsyncIterator[str]:
+            yield "a"
+
+        return _gen()
+
+    stream = await executor.execute_stream(object(), operation, request=_request())
+    await stream.aclose()
+
+    assert metrics.jobs_started == []
+    assert metrics.jobs_finished == []
 
 
 def test_loki_json_formatter_serializes_extra_fields() -> None:

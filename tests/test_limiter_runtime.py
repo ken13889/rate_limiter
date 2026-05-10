@@ -9,6 +9,7 @@ import pytest
 
 from essential_rate_limiter import (
     CompletionFeedback,
+    CompletionStatus,
     DistributedRateLimiter,
     LeaseInfo,
     LeaseLostError,
@@ -51,6 +52,23 @@ class _CompletionLeaseStub(_LeaseStub):
         self.complete_calls.append(feedback)
         self.release_finished.set()
         return True
+
+
+@dataclass(slots=True)
+class _CleanupCompletionLeaseStub(_LeaseStub):
+    cleanup_calls: list[CompletionFeedback | None] = field(default_factory=list)
+    cleanup_started: asyncio.Event = field(default_factory=asyncio.Event)
+    allow_cleanup_finish: asyncio.Event = field(default_factory=asyncio.Event)
+    cleanup_finished: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def cleanup_complete(self, feedback: CompletionFeedback | None = None) -> bool:
+        self.cleanup_calls.append(feedback)
+        self.cleanup_started.set()
+        try:
+            await self.allow_cleanup_finish.wait()
+            return True
+        finally:
+            self.cleanup_finished.set()
 
 
 @dataclass(slots=True)
@@ -459,6 +477,35 @@ async def test_run_operation_error_does_not_wait_for_slow_release() -> None:
 
     assert elapsed_seconds < 0.1
     await asyncio.wait_for(lease.release_finished.wait(), timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_aclose_waits_for_background_cleanup_tasks() -> None:
+    lease = _CleanupCompletionLeaseStub()
+    limiter = DistributedRateLimiter(_BackendStub(lease))
+
+    async def operation() -> None:
+        raise ValueError("provider boom")
+
+    with pytest.raises(ValueError, match="provider boom"):
+        await limiter.run(
+            model="gpt-5-mini",
+            limits=ModelLimits(rpm=60),
+            estimated_tokens=1,
+            operation=operation,
+        )
+
+    await asyncio.wait_for(lease.cleanup_started.wait(), timeout=1.0)
+    close_task = asyncio.create_task(limiter.aclose())
+    await asyncio.sleep(0)
+
+    assert close_task.done() is False
+
+    lease.allow_cleanup_finish.set()
+    await close_task
+
+    assert lease.cleanup_finished.is_set()
+    assert lease.cleanup_calls == [CompletionFeedback(status=CompletionStatus.ERROR)]
 
 
 @pytest.mark.asyncio

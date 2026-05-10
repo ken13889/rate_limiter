@@ -65,6 +65,16 @@ except ModelBusyError as exc:
     print(f"retry later, ETA is about {exc.eta_seconds:.1f}s")
 ```
 
+When the limiter owns its Redis client, close it cleanly on shutdown with
+`await limiter.aclose()`. You can also use it as an async context manager:
+
+```python
+async with DistributedRateLimiter.redis_from_url("redis://localhost:6379/0") as limiter:
+    ...
+```
+
+This lets pending error-path cleanup tasks finish before the Redis client closes.
+
 If your provider returns actual usage, prefer calling `lease.complete()` with
 `CompletionFeedback(total_tokens=...)` so fixed TPM enforcement can reconcile
 reserved token debt against real consumption.
@@ -161,7 +171,9 @@ async for chunk in stream:
 
 If the provider fails before the first chunk, the wrapper can retry. If it fails after output has already started, the wrapper raises `StreamInterruptedError` instead of replaying a partially visible response.
 
-`execute_stream()` starts wrapper job accounting when you create the stream object, so it is intended to be consumed immediately or handed off to a background task that will drive it to completion. Retry time budgeting begins when iteration actually starts.
+If you stop consuming a stream early, close it explicitly with `await stream.aclose()` so the shared limiter slot is released promptly.
+
+`execute_stream()` starts wrapper job accounting when iteration actually begins. Creating and then discarding or closing an unstarted stream does not open a job. Retry time budgeting also begins when iteration starts.
 
 ## Reject Long Queues Early
 

@@ -23,12 +23,11 @@ T = TypeVar("T")
 LOGGER = logging.getLogger("essential_rate_limiter")
 
 
-def _finalize_in_background(
+def _background_cleanup_task(
     lease: RedisLease,
     *,
-    context: str,
     feedback: CompletionFeedback | None = None,
-) -> None:
+) -> asyncio.Task[bool]:
     cleanup_complete = getattr(lease, "cleanup_complete", None)
     if cleanup_complete is not None and feedback is not None:
         coroutine = cast(
@@ -43,28 +42,10 @@ def _finalize_in_background(
         else:
             coroutine = lease.release()
         task_name = f"essential-rate-limiter-release-{lease.job_id}"
-    task: asyncio.Task[bool] = asyncio.create_task(
+    return asyncio.create_task(
         coroutine,
         name=task_name,
     )
-
-    def _done_callback(completed_task: asyncio.Task[bool]) -> None:
-        try:
-            completed_task.result()
-        except asyncio.CancelledError:
-            return
-        except Exception:
-            LOGGER.warning(
-                "lease release failed during cleanup",
-                extra={
-                    "context": context,
-                    "job_id": lease.job_id,
-                    "model": lease.model,
-                },
-                exc_info=True,
-            )
-
-    task.add_done_callback(_done_callback)
 
 
 async def _complete_or_release(
@@ -129,7 +110,7 @@ class _Slot:
         if exc_type is None:
             await _cleanup_after_success(self.lease)
             return None
-        _finalize_in_background(
+        self.limiter._finalize_in_background(
             self.lease,
             context="slot",
             feedback=CompletionFeedback(status=CompletionStatus.ERROR),
@@ -140,6 +121,58 @@ class _Slot:
 class DistributedRateLimiter:
     def __init__(self, backend: RedisBackend) -> None:
         self._backend = backend
+        self._background_cleanup_tasks: set[asyncio.Task[bool]] = set()
+
+    def _finalize_in_background(
+        self,
+        lease: RedisLease,
+        *,
+        context: str,
+        feedback: CompletionFeedback | None = None,
+    ) -> None:
+        task = _background_cleanup_task(lease, feedback=feedback)
+        self._background_cleanup_tasks.add(task)
+
+        def _done_callback(completed_task: asyncio.Task[bool]) -> None:
+            self._background_cleanup_tasks.discard(completed_task)
+            try:
+                completed_task.result()
+            except asyncio.CancelledError:
+                LOGGER.warning(
+                    "lease cleanup task was cancelled",
+                    extra={
+                        "context": context,
+                        "job_id": lease.job_id,
+                        "model": lease.model,
+                    },
+                )
+            except Exception:
+                LOGGER.warning(
+                    "lease release failed during cleanup",
+                    extra={
+                        "context": context,
+                        "job_id": lease.job_id,
+                        "model": lease.model,
+                    },
+                    exc_info=True,
+                )
+
+        task.add_done_callback(_done_callback)
+
+    async def _drain_background_cleanup_tasks(self) -> None:
+        while self._background_cleanup_tasks:
+            pending_tasks = tuple(self._background_cleanup_tasks)
+            await asyncio.gather(
+                *(asyncio.shield(task) for task in pending_tasks),
+                return_exceptions=True,
+            )
+
+    async def __aenter__(self) -> DistributedRateLimiter:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        await self.aclose()
 
     @classmethod
     def redis_from_url(
@@ -227,7 +260,7 @@ class DistributedRateLimiter:
         try:
             result = await operation()
         except BaseException:
-            _finalize_in_background(
+            self._finalize_in_background(
                 lease,
                 context="run",
                 feedback=CompletionFeedback(status=CompletionStatus.ERROR),
@@ -358,4 +391,5 @@ class DistributedRateLimiter:
             await asyncio.sleep(interval_seconds)
 
     async def aclose(self) -> None:
+        await self._drain_background_cleanup_tasks()
         await self._backend.aclose()
