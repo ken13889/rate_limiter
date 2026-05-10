@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import inspect
 import logging
 import math
 import random
+import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import nullcontext
@@ -189,16 +192,225 @@ AsyncStreamOperation = Callable[
 ]
 
 
+_RETRY_DELAY_VALUE_RE = re.compile(
+    r"^\s*(?P<number>\d+(?:\.\d+)?)\s*(?P<unit>ms|s|sec|secs|second|seconds)?\s*$",
+    re.IGNORECASE,
+)
+_RETRY_DELAY_TEXT_RE = re.compile(
+    r"(?:retry|try again|reset)\D+(?P<number>\d+(?:\.\d+)?)\s*(?P<unit>ms|s|sec|secs|second|seconds)?",
+    re.IGNORECASE,
+)
+_RETRY_DELAY_KEYS = {"retrydelay", "retry_after", "retryafter", "retry-after"}
+_RESET_HEADER_NAMES = {
+    "x-ratelimit-reset",
+    "ratelimit-reset",
+    "x-ratelimit-reset-requests",
+    "x-ratelimit-reset-tokens",
+}
+
+
+def _max_retry_after(*values: float | None) -> float | None:
+    candidates = [value for value in values if value is not None and value >= 0.0]
+    if not candidates:
+        return None
+    return max(candidates)
+
+
+def _parse_retry_after_seconds(
+    value: Any,
+    *,
+    assume_milliseconds: bool = False,
+) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+        if assume_milliseconds:
+            seconds /= 1000.0
+        return max(0.0, seconds)
+    if not isinstance(value, str):
+        return None
+
+    stripped = value.strip()
+    if not stripped:
+        return None
+
+    if assume_milliseconds:
+        try:
+            return max(0.0, float(stripped) / 1000.0)
+        except ValueError:
+            pass
+
+    try:
+        return max(0.0, float(stripped))
+    except ValueError:
+        pass
+
+    duration_match = _RETRY_DELAY_VALUE_RE.fullmatch(stripped)
+    if duration_match is not None:
+        number = float(duration_match.group("number"))
+        unit = (duration_match.group("unit") or "s").lower()
+        if unit == "ms":
+            return number / 1000.0
+        return number
+
+    try:
+        retry_at = parsedate_to_datetime(stripped)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=timezone.utc)
+    return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+
+
+def _extract_retry_after_from_text(text: str | None) -> float | None:
+    if not isinstance(text, str) or not text.strip():
+        return None
+    match = _RETRY_DELAY_TEXT_RE.search(text)
+    if match is None:
+        return None
+    raw_value = match.group("number")
+    raw_unit = match.group("unit") or "s"
+    return _parse_retry_after_seconds(f"{raw_value}{raw_unit}")
+
+
+def _extract_retry_after_from_headers(headers: Any) -> float | None:
+    if headers is None or not hasattr(headers, "items"):
+        return None
+
+    candidates: list[float] = []
+    for raw_name, raw_value in headers.items():
+        header_name = str(raw_name).lower()
+        if header_name == "retry-after-ms":
+            seconds = _parse_retry_after_seconds(raw_value, assume_milliseconds=True)
+        elif header_name == "retry-after" or header_name in _RESET_HEADER_NAMES:
+            seconds = _parse_retry_after_seconds(raw_value)
+        elif "retry-after" in header_name or (
+            "reset" in header_name and ("ratelimit" in header_name or "rate-limit" in header_name)
+        ):
+            seconds = _parse_retry_after_seconds(raw_value)
+        else:
+            seconds = None
+        if seconds is not None:
+            candidates.append(seconds)
+
+    if not candidates:
+        return None
+    return max(candidates)
+
+
+def _normalized_headers(headers: Any) -> dict[str, Any] | None:
+    if headers is None or not hasattr(headers, "items"):
+        return None
+    return {str(raw_name).lower(): raw_value for raw_name, raw_value in headers.items()}
+
+
+def _safe_response_json(response: Any) -> Any:
+    if response is None or not hasattr(response, "json"):
+        return None
+    try:
+        return response.json()
+    except Exception:
+        return None
+
+
+def _extract_retry_after_from_payload(payload: Any) -> float | None:
+    candidates: list[float] = []
+
+    def visit(value: Any, key_name: str | None = None) -> None:
+        normalized_key = "" if key_name is None else key_name.lower().replace("_", "").replace("-", "")
+        if isinstance(value, dict):
+            for nested_key, nested_value in value.items():
+                visit(nested_value, str(nested_key))
+            return
+        if isinstance(value, list):
+            for item in value:
+                visit(item, key_name)
+            return
+        if isinstance(value, str):
+            seconds = None
+            if normalized_key in _RETRY_DELAY_KEYS or "retry" in normalized_key or "reset" in normalized_key:
+                seconds = _parse_retry_after_seconds(value)
+            if seconds is None:
+                seconds = _extract_retry_after_from_text(value)
+            if seconds is not None:
+                candidates.append(seconds)
+            return
+        if isinstance(value, (int, float)) and normalized_key in _RETRY_DELAY_KEYS:
+            seconds = _parse_retry_after_seconds(value)
+            if seconds is not None:
+                candidates.append(seconds)
+
+    visit(payload)
+    if not candidates:
+        return None
+    return max(candidates)
+
+
+def _extract_rate_limit_retry_after_seconds(exc: BaseException) -> float | None:
+    response = getattr(exc, "response", None)
+    response_headers = None if response is None else getattr(response, "headers", None)
+    response_payload = _safe_response_json(response)
+    response_text = None if response is None else getattr(response, "text", None)
+    explicit_headers = getattr(exc, "headers", None)
+    explicit_body = getattr(exc, "body", None)
+    explicit_response_body = getattr(exc, "response_body", None)
+
+    return _max_retry_after(
+        _extract_retry_after_from_headers(response_headers),
+        _extract_retry_after_from_headers(explicit_headers),
+        _extract_retry_after_from_payload(response_payload),
+        _extract_retry_after_from_payload(explicit_body),
+        _extract_retry_after_from_payload(explicit_response_body),
+        _extract_retry_after_from_text(response_text if isinstance(response_text, str) else None),
+        _extract_retry_after_from_text(str(exc)),
+    )
+
+
+def _extract_openai_success_wait_seconds(result: Any) -> float | None:
+    header_sources: list[Any] = []
+    result_headers = getattr(result, "headers", None)
+    if result_headers is not None:
+        header_sources.append(result_headers)
+    response = getattr(result, "response", None)
+    if response is not None:
+        response_headers = getattr(response, "headers", None)
+        if response_headers is not None:
+            header_sources.append(response_headers)
+    if isinstance(result, Mapping):
+        for key in ("response_headers", "headers"):
+            candidate = result.get(key)
+            if candidate is not None:
+                header_sources.append(candidate)
+
+    candidates: list[float] = []
+    for headers in header_sources:
+        normalized_headers = _normalized_headers(headers)
+        if normalized_headers is None:
+            continue
+        for name in ("x-ratelimit-reset-requests", "x-ratelimit-reset-tokens"):
+            seconds = _parse_retry_after_seconds(normalized_headers.get(name))
+            if seconds is not None:
+                candidates.append(seconds)
+    if not candidates:
+        return None
+    return max(candidates)
+
+
 def default_exception_feedback(
     exc: BaseException,
     context: AttemptContext,
     elapsed_seconds: float,
     decision: RetryDecision,
 ) -> CompletionFeedback:
-    del exc, context
+    del context
+    retry_after_seconds = None
+    if decision.completion_status == CompletionStatus.RATE_LIMITED:
+        retry_after_seconds = _extract_rate_limit_retry_after_seconds(exc)
     return CompletionFeedback(
         status=decision.completion_status,
         elapsed_seconds=max(0.0, elapsed_seconds),
+        rate_limit_retry_after_seconds=retry_after_seconds,
     )
 
 
@@ -207,8 +419,11 @@ def default_result_feedback(
     context: AttemptContext,
     elapsed_seconds: float,
 ) -> CompletionFeedback:
-    del result, context
-    return CompletionFeedback(elapsed_seconds=max(0.0, elapsed_seconds))
+    del context
+    return CompletionFeedback(
+        elapsed_seconds=max(0.0, elapsed_seconds),
+        rate_limit_retry_after_seconds=_extract_openai_success_wait_seconds(result),
+    )
 
 
 def default_exception_classifier(exc: BaseException, context: AttemptContext) -> RetryDecision:

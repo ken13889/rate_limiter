@@ -69,6 +69,7 @@ class AdaptivePolicySettings:
     slowdown_tolerance: float = 1.15
     slowdown_decrease_factor: float = 0.9
     rate_limit_decrease_factor: float = 0.8
+    min_decrease_interval_seconds: float = 20.0
     fast_ms_per_token_ewma_weight: float = 0.2
     slow_ms_per_token_ewma_weight: float = 0.05
     max_upward_step_fraction_per_interval: float = 0.02
@@ -91,6 +92,7 @@ class AdaptivePolicySettings:
             ("slowdown_tolerance", self.slowdown_tolerance),
             ("slowdown_decrease_factor", self.slowdown_decrease_factor),
             ("rate_limit_decrease_factor", self.rate_limit_decrease_factor),
+            ("min_decrease_interval_seconds", self.min_decrease_interval_seconds),
             (
                 "fast_ms_per_token_ewma_weight",
                 self.fast_ms_per_token_ewma_weight,
@@ -178,6 +180,10 @@ class AdaptivePolicySettings:
                 f"slowTol={format(self.slowdown_tolerance, '.17g')}",
                 f"slowDown={format(self.slowdown_decrease_factor, '.17g')}",
                 f"rateLimitDown={format(self.rate_limit_decrease_factor, '.17g')}",
+                (
+                    "minDownIntervalMs="
+                    f"{_signature_milliseconds(self.min_decrease_interval_seconds)}"
+                ),
                 f"fastEwma={format(self.fast_ms_per_token_ewma_weight, '.17g')}",
                 f"slowEwma={format(self.slow_ms_per_token_ewma_weight, '.17g')}",
                 (

@@ -33,6 +33,7 @@ class CompletionFeedback:
     output_tokens: int | None = None
     total_tokens: int | None = None
     elapsed_seconds: float | None = None
+    rate_limit_retry_after_seconds: float | None = None
 
     def __post_init__(self) -> None:
         if self.output_tokens is not None and self.output_tokens < 0:
@@ -50,6 +51,11 @@ class CompletionFeedback:
                 raise ValueError("elapsed_seconds must be finite")
             if self.elapsed_seconds < 0:
                 raise ValueError("elapsed_seconds must be >= 0")
+        if self.rate_limit_retry_after_seconds is not None:
+            if not math.isfinite(self.rate_limit_retry_after_seconds):
+                raise ValueError("rate_limit_retry_after_seconds must be finite")
+            if self.rate_limit_retry_after_seconds < 0:
+                raise ValueError("rate_limit_retry_after_seconds must be >= 0")
 
 
 @dataclass(frozen=True, slots=True)
