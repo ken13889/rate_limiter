@@ -467,7 +467,7 @@ async def test_execute_requeues_provider_rate_limits_in_normal_queue_order() -> 
     assert result == "ok"
     assert calls == 2
     assert limiter.retry_to_front_flags == [False, False]
-    assert metrics.retries == [("rate_limited", 0.0)]
+    assert metrics.retries == [("rate_limited", 1.5)]
     assert first_lease.completions[0] is not None
     assert first_lease.completions[0].status == CompletionStatus.RATE_LIMITED
 

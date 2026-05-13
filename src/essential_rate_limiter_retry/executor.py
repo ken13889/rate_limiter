@@ -135,6 +135,8 @@ class RetryPolicy:
         rng: random.Random,
     ) -> float:
         if reason == "rate_limited":
+            if self.rate_limit_local_delay_seconds <= 0:
+                return self.delay_seconds(attempt_number=attempt_number, rng=rng)
             return self._jittered_delay_seconds(
                 base_delay=self.rate_limit_local_delay_seconds,
                 rng=rng,

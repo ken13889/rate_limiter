@@ -128,15 +128,15 @@ result = await executor.execute(
 
 Retry semantics:
 
-- limiter pressure such as `ModelBusyError` and acquire timeouts are retried at the front of the queue
-- provider `429` errors are requeued in normal queue order by default and rely on the shared Redis cooldown to hold admission across workers
+- limiter pressure such as `ModelBusyError` and acquire timeouts are retried at the front of the queue, and busy rejections now stamp a short shared Redis cooldown so repeated callers do not keep thrashing admission
+- provider `429` errors are requeued in normal queue order by default and rely on the shared Redis cooldown to hold admission across workers; repeated `429` completions inside one active cooldown window do not ratchet the shared penalty again
 - other retryable failures use the standard queue order and the normal local exponential backoff
 - once the retry budget is exhausted, the wrapper raises a sanitized `RetryExhaustedError`
 - streaming retries only happen before the first chunk is emitted
 
 Provider-rate-limit backoff is configurable through `RedisLimiterSettings.rate_limit_backoff`.
-The retry wrapper keeps local delay near zero for `429` by default so it does not double-wait against the shared Redis cooldown.
-If you need to override that behavior for a specific integration, use `RetryPolicy(rate_limit_local_delay_seconds=..., rate_limit_retry_to_front=...)`.
+The same backoff settings also govern the shared cooldown applied after `ModelBusyError` rejections at the limiter boundary.
+When `RetryPolicy(rate_limit_local_delay_seconds=0)` is left at its default, the retry wrapper now falls back to the normal exponential local delay for `429` retries instead of bypassing local delay entirely. If you need a specific local floor for a particular integration, use `RetryPolicy(rate_limit_local_delay_seconds=..., rate_limit_retry_to_front=...)`.
 
 Observability surface:
 
@@ -233,7 +233,10 @@ By default, adaptive mode now starts conservatively at about one request every
 5 seconds and then raises throughput as it learns from completions. The learned
 service-time model can drop below one second when the workload is genuinely
 faster, with a hard floor of 100ms to avoid unstable over-admission from noisy
-or near-zero samples.
+or near-zero samples. Clean completions can now accumulate across low-throughput
+gaps, so an adaptive model that decays to its floor can still recover instead
+of getting pinned indefinitely, and transient service-token spikes decay once
+smaller workloads arrive again.
 
 ## Estimate Before Enqueueing
 
