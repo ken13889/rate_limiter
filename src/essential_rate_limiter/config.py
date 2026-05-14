@@ -43,6 +43,13 @@ def _validate_positive_float(name: str, value: float) -> None:
         raise ValueError(f"{name} must be > 0")
 
 
+def _validate_nonnegative_float(name: str, value: float) -> None:
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be finite")
+    if value < 0:
+        raise ValueError(f"{name} must be >= 0")
+
+
 def _validate_fraction(name: str, value: float) -> None:
     _validate_positive_float(name, value)
     if value > 1.0:
@@ -198,10 +205,11 @@ class AdaptivePolicySettings:
 @dataclass(frozen=True, slots=True)
 class RateLimitBackoffSettings:
     enabled: bool = True
-    base_seconds: float = 1.0
+    base_seconds: float = 10.0
     max_seconds: float = 60.0
     multiplier: float = 2.0
     decay_step_seconds: float = 30.0
+    min_increase_interval_seconds: float = 10.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.enabled, bool):
@@ -211,6 +219,10 @@ class RateLimitBackoffSettings:
         _validate_positive_float("max_seconds", self.max_seconds)
         _validate_positive_float("multiplier", self.multiplier)
         _validate_positive_float("decay_step_seconds", self.decay_step_seconds)
+        _validate_nonnegative_float(
+            "min_increase_interval_seconds",
+            self.min_increase_interval_seconds,
+        )
 
         if self.max_seconds < self.base_seconds:
             raise ValueError("max_seconds must be >= base_seconds")
@@ -221,12 +233,16 @@ class RateLimitBackoffSettings:
     def config_signature(self) -> str:
         return "|".join(
             [
-                "rlb:v1",
+                "rlb:v2",
                 f"enabled={1 if self.enabled else 0}",
                 f"baseMs={_signature_milliseconds(self.base_seconds)}",
                 f"maxMs={_signature_milliseconds(self.max_seconds)}",
                 f"mult={format(self.multiplier, '.17g')}",
                 f"decayMs={_signature_milliseconds(self.decay_step_seconds)}",
+                (
+                    "minIncreaseMs="
+                    f"{_signature_milliseconds(max(0.001, self.min_increase_interval_seconds))}"
+                ),
             ]
         )
 

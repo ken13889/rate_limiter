@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from essential_rate_limiter import (
     CompletionFeedback,
+    ErrorClassification,
     CompletionStatus,
     DistributedRateLimiter,
     JobResolutionError,
@@ -33,6 +34,7 @@ from essential_rate_limiter_retry import (
 
 def test_top_level_import_surface_is_available() -> None:
     assert CompletionFeedback.__name__ == "CompletionFeedback"
+    assert ErrorClassification.__name__ == "ErrorClassification"
     assert CompletionStatus.__name__ == "CompletionStatus"
     assert DistributedRateLimiter.__name__ == "DistributedRateLimiter"
     assert JobResolutionError.__name__ == "JobResolutionError"

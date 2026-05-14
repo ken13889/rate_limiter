@@ -144,6 +144,7 @@ local backoff_base_ms = tonumber(ARGV[19])
 local backoff_max_ms = tonumber(ARGV[20])
 local backoff_multiplier = tonumber(ARGV[21])
 local backoff_decay_step_ms = tonumber(ARGV[22])
+local backoff_min_increase_interval_ms = tonumber(ARGV[23])
 
 local time_parts = redis.call("TIME")
 local now_ms = (tonumber(time_parts[1]) * 1000) + math.floor(tonumber(time_parts[2]) / 1000)
@@ -382,6 +383,24 @@ local function decayed_busy_backoff_level(stored_level, last_event_ms, at_ms)
     return math.max(0, stored_level - ((at_ms - last_event_ms) / backoff_decay_step_ms))
 end
 
+local function busy_backoff_penalty_ms_for_level(level)
+    local normalized_level = math.max(1, level)
+    return math.min(
+        backoff_max_ms,
+        math.max(1, math.ceil(backoff_base_ms * (backoff_multiplier ^ (normalized_level - 1))))
+    )
+end
+
+local function should_increase_busy_backoff(last_event_ms, at_ms)
+    if not backoff_min_increase_interval_ms or backoff_min_increase_interval_ms <= 0 then
+        return true
+    end
+    if not last_event_ms or last_event_ms <= 0 then
+        return true
+    end
+    return (at_ms - last_event_ms) >= backoff_min_increase_interval_ms
+end
+
 local function apply_shared_busy_backoff()
     if not backoff_enabled then
         return
@@ -404,18 +423,27 @@ local function apply_shared_busy_backoff()
     end
 
     local current_level = decayed_busy_backoff_level(stored_level, last_event_ms, now_ms)
-    local next_level = current_level + 1
-    local penalty_ms = math.min(
-        backoff_max_ms,
-        math.max(1, math.ceil(backoff_base_ms * (backoff_multiplier ^ next_level)))
-    )
+    local baseline_level = 0
+    if current_level > 0 then
+        baseline_level = math.max(1, current_level)
+    end
+    local next_level = baseline_level
+    local next_last_event_ms = last_event_ms
+    if baseline_level <= 0 then
+        next_level = 1
+        next_last_event_ms = now_ms
+    elseif should_increase_busy_backoff(last_event_ms, now_ms) then
+        next_level = baseline_level + 1
+        next_last_event_ms = now_ms
+    end
+    local penalty_ms = busy_backoff_penalty_ms_for_level(next_level)
     local busy_until_ms = now_ms + penalty_ms
     redis.call(
         "HSET",
         state_key,
         "busy_backoff_level", next_level,
         "busy_backoff_until_ms", busy_until_ms,
-        "busy_backoff_last_event_ms", now_ms,
+        "busy_backoff_last_event_ms", next_last_event_ms,
         "busy_backoff_last_penalty_ms", penalty_ms,
         "request_next_free_ms", math.max(existing_request_next_free_ms, busy_until_ms)
     )
@@ -616,7 +644,7 @@ local function simulate_eta(ahead_ids, initial_day_bucket, initial_day_count, in
                 preview_day_count,
                 preview_day_reset_at_ms
             )
-            if next_start_ms - now_ms > busy_threshold_ms then
+            if busy_threshold_ms > 0 and next_start_ms - now_ms > busy_threshold_ms then
                 break
             end
         end
@@ -663,7 +691,7 @@ if ahead_ids then
 end
 local caller_eta_ms = simulate_eta(ahead_ids or {}, day_bucket, day_count, day_reset_at_ms)
 
-if caller_eta_ms > busy_threshold_ms then
+if busy_threshold_ms > 0 and caller_eta_ms > busy_threshold_ms then
     local job_key = job_prefix .. job_id
     redis.call("ZREM", priority_key, job_id)
     redis.call("ZREM", standard_key, job_id)
@@ -1017,7 +1045,7 @@ local function simulate_eta(ahead_ids, ignore_state_clocks, initial_day_bucket, 
             preview_day_count,
             preview_day_reset_at_ms
         )
-        if next_start_ms - now_ms > busy_threshold_ms then
+        if busy_threshold_ms > 0 and next_start_ms - now_ms > busy_threshold_ms then
             break
         end
     end
@@ -1086,7 +1114,7 @@ if not ignore_state_clocks then
     request_next_free_ms = math.max(now_ms, tonumber(redis.call("HGET", state_key, "request_next_free_ms")) or 0)
     token_next_free_ms = math.max(now_ms, tonumber(redis.call("HGET", state_key, "token_next_free_ms")) or 0)
 end
-if caller_eta_ms > busy_threshold_ms then
+if busy_threshold_ms > 0 and caller_eta_ms > busy_threshold_ms then
     return {
         "busy",
         caller_eta_ms,
@@ -1162,6 +1190,7 @@ local backoff_base_ms = tonumber(ARGV[35])
 local backoff_max_ms = tonumber(ARGV[36])
 local backoff_multiplier = tonumber(ARGV[37])
 local backoff_decay_step_ms = tonumber(ARGV[38])
+local backoff_min_increase_interval_ms = tonumber(ARGV[39])
 
 local time_parts = redis.call("TIME")
 local now_ms = (tonumber(time_parts[1]) * 1000) + math.floor(tonumber(time_parts[2]) / 1000)
@@ -1337,6 +1366,7 @@ local function ensure_adaptive_fields(seed_rpm)
         "adaptive_cooldown_until_ms", tonumber(redis.call("HGET", state_key, "adaptive_cooldown_until_ms")) or 0,
         "adaptive_window_started_ms", adaptive_window_started_ms,
         "adaptive_window_successes", tonumber(redis.call("HGET", state_key, "adaptive_window_successes")) or 0,
+        "adaptive_window_constrained_successes", tonumber(redis.call("HGET", state_key, "adaptive_window_constrained_successes")) or 0,
         "adaptive_window_rate_limits", tonumber(redis.call("HGET", state_key, "adaptive_window_rate_limits")) or 0,
         "adaptive_window_slowdowns", tonumber(redis.call("HGET", state_key, "adaptive_window_slowdowns")) or 0,
         "adaptive_window_total_tokens", tonumber(redis.call("HGET", state_key, "adaptive_window_total_tokens")) or 0,
@@ -1585,6 +1615,24 @@ local function decayed_busy_backoff_level(stored_level, last_event_ms, at_ms)
     return math.max(0, stored_level - ((at_ms - last_event_ms) / backoff_decay_step_ms))
 end
 
+local function busy_backoff_penalty_ms_for_level(level)
+    local normalized_level = math.max(1, level)
+    return math.min(
+        backoff_max_ms,
+        math.max(1, math.ceil(backoff_base_ms * (backoff_multiplier ^ (normalized_level - 1))))
+    )
+end
+
+local function should_increase_busy_backoff(last_event_ms, at_ms)
+    if not backoff_min_increase_interval_ms or backoff_min_increase_interval_ms <= 0 then
+        return true
+    end
+    if not last_event_ms or last_event_ms <= 0 then
+        return true
+    end
+    return (at_ms - last_event_ms) >= backoff_min_increase_interval_ms
+end
+
 local function apply_shared_busy_backoff()
     if not backoff_enabled then
         return
@@ -1607,18 +1655,27 @@ local function apply_shared_busy_backoff()
     end
 
     local current_level = decayed_busy_backoff_level(stored_level, last_event_ms, now_ms)
-    local next_level = current_level + 1
-    local penalty_ms = math.min(
-        backoff_max_ms,
-        math.max(1, math.ceil(backoff_base_ms * (backoff_multiplier ^ next_level)))
-    )
+    local baseline_level = 0
+    if current_level > 0 then
+        baseline_level = math.max(1, current_level)
+    end
+    local next_level = baseline_level
+    local next_last_event_ms = last_event_ms
+    if baseline_level <= 0 then
+        next_level = 1
+        next_last_event_ms = now_ms
+    elseif should_increase_busy_backoff(last_event_ms, now_ms) then
+        next_level = baseline_level + 1
+        next_last_event_ms = now_ms
+    end
+    local penalty_ms = busy_backoff_penalty_ms_for_level(next_level)
     local busy_until_ms = now_ms + penalty_ms
     redis.call(
         "HSET",
         state_key,
         "busy_backoff_level", next_level,
         "busy_backoff_until_ms", busy_until_ms,
-        "busy_backoff_last_event_ms", now_ms,
+        "busy_backoff_last_event_ms", next_last_event_ms,
         "busy_backoff_last_penalty_ms", penalty_ms,
         "request_next_free_ms", math.max(existing_request_next_free_ms, busy_until_ms)
     )
@@ -1628,9 +1685,17 @@ local function request_interval_ms()
     return math.max(1, math.ceil(60000 / adaptive_rpm()))
 end
 
-local function expected_service_ms(tokens)
+local function service_tokens_for_duration_estimate(tokens)
     local normalized_tokens = math.max(1, tokens or 0)
-    return math.max(min_service_ms, math.ceil(average_ms_per_token() * normalized_tokens))
+    local learned_service_tokens = math.max(1, math.ceil(average_service_tokens()))
+    return math.min(normalized_tokens, learned_service_tokens)
+end
+
+local function expected_service_ms(tokens)
+    return math.max(
+        min_service_ms,
+        math.ceil(average_ms_per_token() * service_tokens_for_duration_estimate(tokens))
+    )
 end
 
 local function average_job_duration_ms()
@@ -1736,7 +1801,7 @@ local function simulate_eta(ahead_ids)
             slot_times[slot_index] = start_ms + expected_service_ms(ahead_tokens)
             local _, next_slot_ready_at = next_slot_index(slot_times)
             local next_start_ms = math.max(now_ms, request_at, next_slot_ready_at)
-            if next_start_ms - now_ms > busy_threshold_ms then
+            if busy_threshold_ms > 0 and next_start_ms - now_ms > busy_threshold_ms then
                 break
             end
         end
@@ -1779,7 +1844,7 @@ if ahead_ids then
 end
 local caller_eta_ms, request_at, slot_index, slot_ready_at, caller_service_ms = simulate_eta(ahead_ids or {})
 
-if caller_eta_ms > busy_threshold_ms then
+if busy_threshold_ms > 0 and caller_eta_ms > busy_threshold_ms then
     local job_key = job_prefix .. job_id
     redis.call("ZREM", priority_key, job_id)
     redis.call("ZREM", standard_key, job_id)
@@ -1963,6 +2028,7 @@ local function ensure_adaptive_fields()
         "adaptive_cooldown_until_ms", tonumber(redis.call("HGET", state_key, "adaptive_cooldown_until_ms")) or 0,
         "adaptive_window_started_ms", adaptive_window_started_ms,
         "adaptive_window_successes", tonumber(redis.call("HGET", state_key, "adaptive_window_successes")) or 0,
+        "adaptive_window_constrained_successes", tonumber(redis.call("HGET", state_key, "adaptive_window_constrained_successes")) or 0,
         "adaptive_window_rate_limits", tonumber(redis.call("HGET", state_key, "adaptive_window_rate_limits")) or 0,
         "adaptive_window_slowdowns", tonumber(redis.call("HGET", state_key, "adaptive_window_slowdowns")) or 0,
         "adaptive_window_total_tokens", tonumber(redis.call("HGET", state_key, "adaptive_window_total_tokens")) or 0,
@@ -2059,9 +2125,20 @@ local function request_interval_ms(ignore_state)
     return math.max(1, math.ceil(60000 / adaptive_rpm(ignore_state)))
 end
 
-local function expected_service_ms(tokens, ignore_state)
+local function service_tokens_for_duration_estimate(tokens, ignore_state)
     local normalized_tokens = math.max(1, tokens or 0)
-    return math.max(min_service_ms, math.ceil(average_ms_per_token(ignore_state) * normalized_tokens))
+    local learned_service_tokens = math.max(1, math.ceil(average_service_tokens(ignore_state)))
+    return math.min(normalized_tokens, learned_service_tokens)
+end
+
+local function expected_service_ms(tokens, ignore_state)
+    return math.max(
+        min_service_ms,
+        math.ceil(
+            average_ms_per_token(ignore_state)
+            * service_tokens_for_duration_estimate(tokens, ignore_state)
+        )
+    )
 end
 
 local function average_job_duration_ms(ignore_state)
@@ -2207,7 +2284,7 @@ for _, ahead_job_id in ipairs(ahead_ids) do
     slot_times[slot_index] = start_ms + expected_service_ms(ahead_tokens, ignore_state)
     local _, next_slot_ready_at = next_slot_index(slot_times)
     local next_start_ms = math.max(now_ms, request_at, next_slot_ready_at)
-    if next_start_ms - now_ms > busy_threshold_ms then
+    if busy_threshold_ms > 0 and next_start_ms - now_ms > busy_threshold_ms then
         break
     end
 end
@@ -2215,7 +2292,7 @@ end
 local _, slot_ready_at = next_slot_index(slot_times)
 local caller_start_ms = math.max(now_ms, request_at, slot_ready_at)
 local caller_eta_ms = math.max(0, caller_start_ms - now_ms)
-if caller_eta_ms > busy_threshold_ms then
+if busy_threshold_ms > 0 and caller_eta_ms > busy_threshold_ms then
     return {
         "busy",
         caller_eta_ms,
@@ -2260,27 +2337,29 @@ local status = ARGV[4]
 local output_tokens = tonumber(ARGV[5])
 local total_tokens = tonumber(ARGV[6])
 local elapsed_ms = tonumber(ARGV[7])
-local min_rpm = tonumber(ARGV[8])
-local max_rpm = tonumber(ARGV[9])
-local cooldown_after_rate_limit_ms = tonumber(ARGV[10])
-local provider_rate_limit_retry_after_ms = tonumber(ARGV[11]) or 0
-local increase_interval_ms = tonumber(ARGV[12])
-local increase_factor_per_window = tonumber(ARGV[13])
-local min_successes_per_window = tonumber(ARGV[14])
-local min_window_tokens = tonumber(ARGV[15])
-local slowdown_tolerance = tonumber(ARGV[16])
-local slowdown_decrease_factor = tonumber(ARGV[17])
-local rate_limit_decrease_factor = tonumber(ARGV[18])
-local min_decrease_interval_ms = tonumber(ARGV[19])
-local fast_ms_per_token_ewma_weight = tonumber(ARGV[20])
-local slow_ms_per_token_ewma_weight = tonumber(ARGV[21])
-local max_upward_step_fraction_per_interval = tonumber(ARGV[22])
-local min_upward_step_rpm = tonumber(ARGV[23])
-local backoff_enabled = ARGV[24] == "1"
-local backoff_base_ms = tonumber(ARGV[25])
-local backoff_max_ms = tonumber(ARGV[26])
-local backoff_multiplier = tonumber(ARGV[27])
-local backoff_decay_step_ms = tonumber(ARGV[28])
+local error_classification = ARGV[8] or ""
+local min_rpm = tonumber(ARGV[9])
+local max_rpm = tonumber(ARGV[10])
+local cooldown_after_rate_limit_ms = tonumber(ARGV[11])
+local provider_rate_limit_retry_after_ms = tonumber(ARGV[12]) or 0
+local increase_interval_ms = tonumber(ARGV[13])
+local increase_factor_per_window = tonumber(ARGV[14])
+local min_successes_per_window = tonumber(ARGV[15])
+local min_window_tokens = tonumber(ARGV[16])
+local slowdown_tolerance = tonumber(ARGV[17])
+local slowdown_decrease_factor = tonumber(ARGV[18])
+local rate_limit_decrease_factor = tonumber(ARGV[19])
+local min_decrease_interval_ms = tonumber(ARGV[20])
+local fast_ms_per_token_ewma_weight = tonumber(ARGV[21])
+local slow_ms_per_token_ewma_weight = tonumber(ARGV[22])
+local max_upward_step_fraction_per_interval = tonumber(ARGV[23])
+local min_upward_step_rpm = tonumber(ARGV[24])
+local backoff_enabled = ARGV[25] == "1"
+local backoff_base_ms = tonumber(ARGV[26])
+local backoff_max_ms = tonumber(ARGV[27])
+local backoff_multiplier = tonumber(ARGV[28])
+local backoff_decay_step_ms = tonumber(ARGV[29])
+local backoff_min_increase_interval_ms = tonumber(ARGV[30])
 
 local job_key = job_prefix .. job_id
 local job_state = redis.call("HGET", job_key, "state")
@@ -2319,6 +2398,24 @@ local function decayed_rate_limit_backoff_level(stored_level, last_event_ms, now
         return math.max(0, stored_level)
     end
     return math.max(0, stored_level - ((now_ms - last_event_ms) / backoff_decay_step_ms))
+end
+
+local function rate_limit_backoff_penalty_ms_for_level(level)
+    local normalized_level = math.max(1, level)
+    return math.min(
+        backoff_max_ms,
+        math.max(1, math.ceil(backoff_base_ms * (backoff_multiplier ^ (normalized_level - 1))))
+    )
+end
+
+local function should_increase_rate_limit_backoff(last_event_ms, now_ms)
+    if not backoff_min_increase_interval_ms or backoff_min_increase_interval_ms <= 0 then
+        return true
+    end
+    if not last_event_ms or last_event_ms <= 0 then
+        return true
+    end
+    return (now_ms - last_event_ms) >= backoff_min_increase_interval_ms
 end
 
 local function apply_shared_rate_limit_backoff()
@@ -2366,11 +2463,20 @@ local function apply_shared_rate_limit_backoff()
         return
     end
     local current_level = decayed_rate_limit_backoff_level(stored_level, last_event_ms, now_ms)
-    local next_level = current_level + 1
-    local penalty_ms = math.min(
-        backoff_max_ms,
-        math.max(1, math.ceil(backoff_base_ms * (backoff_multiplier ^ next_level)))
-    )
+    local baseline_level = 0
+    if current_level > 0 then
+        baseline_level = math.max(1, current_level)
+    end
+    local next_level = baseline_level
+    local next_last_event_ms = last_event_ms
+    if baseline_level <= 0 then
+        next_level = 1
+        next_last_event_ms = now_ms
+    elseif should_increase_rate_limit_backoff(last_event_ms, now_ms) then
+        next_level = baseline_level + 1
+        next_last_event_ms = now_ms
+    end
+    local penalty_ms = rate_limit_backoff_penalty_ms_for_level(next_level)
     penalty_ms = math.max(penalty_ms, provider_penalty_ms)
     local backoff_until_ms = math.max(stored_until_ms, now_ms + penalty_ms)
 
@@ -2379,35 +2485,14 @@ local function apply_shared_rate_limit_backoff()
         state_key,
         "rate_limit_backoff_level", next_level,
         "rate_limit_backoff_until_ms", backoff_until_ms,
-        "rate_limit_backoff_last_event_ms", now_ms,
+        "rate_limit_backoff_last_event_ms", next_last_event_ms,
         "rate_limit_backoff_last_penalty_ms", penalty_ms,
         "request_next_free_ms", math.max(existing_request_next_free_ms, backoff_until_ms)
     )
 end
 
 local function apply_provider_wait_hint()
-    if status ~= "success" then
-        return
-    end
-    if provider_rate_limit_retry_after_ms <= 0 then
-        return
-    end
-    if redis.call("EXISTS", state_key) == 0 then
-        return
-    end
-    if job_state ~= "running" then
-        return
-    end
-
-    local time_parts = redis.call("TIME")
-    local now_ms = (tonumber(time_parts[1]) * 1000) + math.floor(tonumber(time_parts[2]) / 1000)
-    local existing_request_next_free_ms = tonumber(redis.call("HGET", state_key, "request_next_free_ms")) or 0
-
-    redis.call(
-        "HSET",
-        state_key,
-        "request_next_free_ms", math.max(existing_request_next_free_ms, now_ms + provider_rate_limit_retry_after_ms)
-    )
+    return
 end
 
 local function update_adaptive_state()
@@ -2443,6 +2528,7 @@ local function update_adaptive_state()
             state_key,
             "adaptive_window_started_ms", window_started_ms,
             "adaptive_window_successes", 0,
+            "adaptive_window_constrained_successes", 0,
             "adaptive_window_rate_limits", 0,
             "adaptive_window_slowdowns", 0,
             "adaptive_window_total_tokens", 0,
@@ -2558,12 +2644,20 @@ local function update_adaptive_state()
     local last_increase_ms = tonumber(redis.call("HGET", state_key, "adaptive_last_increase_ms")) or 0
     local window_started_ms = tonumber(redis.call("HGET", state_key, "adaptive_window_started_ms")) or now_ms
     local window_successes = tonumber(redis.call("HGET", state_key, "adaptive_window_successes")) or 0
+    local window_constrained_successes = tonumber(redis.call("HGET", state_key, "adaptive_window_constrained_successes")) or 0
     local window_rate_limits = tonumber(redis.call("HGET", state_key, "adaptive_window_rate_limits")) or 0
     local window_slowdowns = tonumber(redis.call("HGET", state_key, "adaptive_window_slowdowns")) or 0
     local window_total_tokens = tonumber(redis.call("HGET", state_key, "adaptive_window_total_tokens")) or 0
     local window_total_elapsed_ms = tonumber(redis.call("HGET", state_key, "adaptive_window_total_elapsed_ms")) or 0
 
     if status == "success" then
+        local submitted_at_ms = tonumber(redis.call("HGET", job_key, "submitted_at_ms")) or now_ms
+        local started_at_ms = tonumber(redis.call("HGET", job_key, "started_at_ms")) or submitted_at_ms
+        local constrained_successes = 0
+        if started_at_ms > submitted_at_ms then
+            constrained_successes = 1
+        end
+
         local observed_service_tokens = total_tokens
         if not observed_service_tokens or observed_service_tokens <= 0 then
             observed_service_tokens = estimated_tokens
@@ -2622,6 +2716,7 @@ local function update_adaptive_state()
                 "adaptive_cooldown_until_ms", math.max(cooldown_until_ms, now_ms + cooldown_after_rate_limit_ms),
                 "adaptive_window_started_ms", now_ms,
                 "adaptive_window_successes", 0,
+                "adaptive_window_constrained_successes", window_constrained_successes + constrained_successes,
                 "adaptive_window_rate_limits", window_rate_limits,
                 "adaptive_window_slowdowns", window_slowdowns + 1,
                 "adaptive_window_total_tokens", window_total_tokens + math.max(0, observed_service_tokens or 0),
@@ -2641,6 +2736,7 @@ local function update_adaptive_state()
         ) then
             window_started_ms = now_ms
             window_successes = 0
+            window_constrained_successes = 0
             window_rate_limits = 0
             window_slowdowns = 0
             window_total_tokens = 0
@@ -2656,12 +2752,14 @@ local function update_adaptive_state()
             observed_window_tokens = observed_service_tokens
         end
         window_successes = window_successes + 1
+        window_constrained_successes = window_constrained_successes + constrained_successes
         window_total_tokens = window_total_tokens + math.max(0, observed_window_tokens or 0)
         window_total_elapsed_ms = window_total_elapsed_ms + math.max(0, elapsed_ms or 0)
 
         if now_ms >= cooldown_until_ms
             and (now_ms - last_increase_ms) >= increase_interval_ms
             and window_successes >= min_successes_per_window
+            and window_constrained_successes > 0
             and window_total_tokens >= min_window_tokens
             and window_rate_limits == 0
             and window_slowdowns == 0 then
@@ -2687,6 +2785,7 @@ local function update_adaptive_state()
             state_key,
             "adaptive_window_started_ms", window_started_ms,
             "adaptive_window_successes", window_successes,
+            "adaptive_window_constrained_successes", window_constrained_successes,
             "adaptive_window_rate_limits", window_rate_limits,
             "adaptive_window_slowdowns", window_slowdowns,
             "adaptive_window_total_tokens", window_total_tokens,
@@ -2722,6 +2821,7 @@ local function update_adaptive_state()
                 "adaptive_cooldown_until_ms", math.max(cooldown_until_ms, next_rate_limit_free_ms),
                 "adaptive_window_started_ms", now_ms,
                 "adaptive_window_successes", 0,
+                "adaptive_window_constrained_successes", window_constrained_successes,
                 "adaptive_window_rate_limits", window_rate_limits + 1,
                 "adaptive_window_slowdowns", window_slowdowns,
                 "adaptive_window_total_tokens", window_total_tokens,
@@ -2738,6 +2838,7 @@ local function update_adaptive_state()
             "adaptive_cooldown_until_ms", math.max(cooldown_until_ms, next_rate_limit_free_ms),
             "adaptive_window_started_ms", now_ms,
             "adaptive_window_successes", 0,
+            "adaptive_window_constrained_successes", window_constrained_successes,
             "adaptive_window_rate_limits", window_rate_limits + 1,
             "adaptive_window_slowdowns", window_slowdowns,
             "adaptive_window_total_tokens", window_total_tokens,
@@ -2745,6 +2846,28 @@ local function update_adaptive_state()
             "request_next_free_ms",
             math.max(existing_next_free_ms, math.max(now_ms + request_interval_ms, next_rate_limit_free_ms))
         )
+    end
+
+    if status == "error" then
+        local provider_caused_error = error_classification == "provider_transient"
+            or error_classification == "provider_overloaded"
+            or error_classification == "provider_permanent"
+        local last_decrease_ms = tonumber(redis.call("HGET", state_key, "adaptive_last_decrease_ms")) or 0
+        local can_decrease = last_decrease_ms <= 0
+            or min_decrease_interval_ms <= 0
+            or (now_ms - last_decrease_ms) >= min_decrease_interval_ms
+        if provider_caused_error and can_decrease then
+            local reduced_rpm = clamp(
+                math.max(current_target_rpm, current_effective_rpm) * slowdown_decrease_factor,
+                min_rpm,
+                max_rpm
+            )
+            local reduced_effective_rpm = math.min(current_effective_rpm, reduced_rpm)
+            set_transition(reduced_rpm, reduced_effective_rpm, "provider_error")
+            redis.call("HSET", state_key, "adaptive_last_decrease_ms", now_ms)
+        end
+        reset_adaptive_window(now_ms)
+        return
     end
 end
 
@@ -3145,6 +3268,7 @@ local backoff_base_ms = tonumber(ARGV[23])
 local backoff_max_ms = tonumber(ARGV[24])
 local backoff_multiplier = tonumber(ARGV[25])
 local backoff_decay_step_ms = tonumber(ARGV[26])
+local backoff_min_increase_interval_ms = tonumber(ARGV[27])
 
 local time_parts = redis.call("TIME")
 local now_ms = (tonumber(time_parts[1]) * 1000) + math.floor(tonumber(time_parts[2]) / 1000)
@@ -3230,6 +3354,7 @@ local function ensure_adaptive_fields()
         "adaptive_cooldown_until_ms", tonumber(redis.call("HGET", state_key, "adaptive_cooldown_until_ms")) or 0,
         "adaptive_window_started_ms", adaptive_window_started_ms,
         "adaptive_window_successes", tonumber(redis.call("HGET", state_key, "adaptive_window_successes")) or 0,
+        "adaptive_window_constrained_successes", tonumber(redis.call("HGET", state_key, "adaptive_window_constrained_successes")) or 0,
         "adaptive_window_rate_limits", tonumber(redis.call("HGET", state_key, "adaptive_window_rate_limits")) or 0,
         "adaptive_window_slowdowns", tonumber(redis.call("HGET", state_key, "adaptive_window_slowdowns")) or 0,
         "adaptive_window_total_tokens", tonumber(redis.call("HGET", state_key, "adaptive_window_total_tokens")) or 0,
@@ -3370,6 +3495,7 @@ local state_values = redis.call(
     "adaptive_cooldown_until_ms",
     "adaptive_window_started_ms",
     "adaptive_window_successes",
+    "adaptive_window_constrained_successes",
     "adaptive_window_rate_limits",
     "adaptive_window_slowdowns",
     "adaptive_window_total_tokens",
@@ -3427,11 +3553,11 @@ local rate_limit_backoff_until_ms = nil
 local rate_limit_backoff_last_penalty_ms = nil
 if state_exists == 1 and backoff_enabled then
     rate_limit_backoff_level = current_rate_limit_backoff_level(
-        tonumber(state_values[24]),
-        tonumber(state_values[26])
+        tonumber(state_values[25]),
+        tonumber(state_values[27])
     )
-    rate_limit_backoff_until_ms = tonumber(state_values[25]) or 0
-    rate_limit_backoff_last_penalty_ms = tonumber(state_values[27]) or 0
+    rate_limit_backoff_until_ms = tonumber(state_values[26]) or 0
+    rate_limit_backoff_last_penalty_ms = tonumber(state_values[28]) or 0
 end
 
 return {
@@ -3721,6 +3847,7 @@ class RedisLease:
             total_tokens=feedback.total_tokens,
             elapsed_seconds=elapsed_seconds,
             rate_limit_retry_after_seconds=feedback.rate_limit_retry_after_seconds,
+            error_classification=feedback.error_classification,
         )
 
     async def _complete_once(self, feedback: CompletionFeedback | None) -> bool:
@@ -4078,6 +4205,7 @@ class RedisBackend:
             str(_milliseconds(backoff.max_seconds)),
             format(backoff.multiplier, ".17g"),
             str(_milliseconds(backoff.decay_step_seconds)),
+            str(_nonnegative_milliseconds(backoff.min_increase_interval_seconds)),
         ]
 
     def _acquire_args(
@@ -4107,7 +4235,7 @@ class RedisBackend:
                 str(_milliseconds(limits.idle_ttl_seconds)),
                 str(_milliseconds(self.settings.queued_lease_seconds)),
                 str(_milliseconds(self.settings.running_lease_seconds)),
-                str(_milliseconds(busy_threshold_seconds)),
+                str(_nonnegative_milliseconds(busy_threshold_seconds)),
                 str(_milliseconds(self.settings.min_poll_seconds)),
                 str(_milliseconds(self.settings.max_poll_seconds)),
                 str(self.settings.reaper_batch_size),
@@ -4139,7 +4267,7 @@ class RedisBackend:
                 str(_milliseconds(limits.idle_ttl_seconds)),
                 str(_milliseconds(self.settings.queued_lease_seconds)),
                 str(_milliseconds(self.settings.running_lease_seconds)),
-                str(_milliseconds(busy_threshold_seconds)),
+                str(_nonnegative_milliseconds(busy_threshold_seconds)),
                 str(_milliseconds(self.settings.min_poll_seconds)),
                 str(_milliseconds(self.settings.max_poll_seconds)),
                 str(self.settings.reaper_batch_size),
@@ -4168,7 +4296,7 @@ class RedisBackend:
                 "" if limits.rpm is None else format(limits.rpm, ".17g"),
                 "" if limits.tpm is None else format(limits.tpm, ".17g"),
                 "" if limits.rpd is None else str(limits.rpd),
-                str(_milliseconds(busy_threshold_seconds)),
+                str(_nonnegative_milliseconds(busy_threshold_seconds)),
             ],
         )
 
@@ -4189,7 +4317,7 @@ class RedisBackend:
                 str(estimated_tokens),
                 "1" if priority else "0",
                 self._adaptive_config_signature(),
-                str(_milliseconds(busy_threshold_seconds)),
+                str(_nonnegative_milliseconds(busy_threshold_seconds)),
                 *self._adaptive_policy_args(),
             ],
         )
@@ -4219,6 +4347,11 @@ class RedisBackend:
             if effective_feedback.rate_limit_retry_after_seconds is None
             else effective_feedback.rate_limit_retry_after_seconds
         )
+        error_classification = (
+            ""
+            if effective_feedback.error_classification is None
+            else effective_feedback.error_classification.value
+        )
         return [
             self._job_prefix,
             job_id,
@@ -4227,6 +4360,7 @@ class RedisBackend:
             output_tokens,
             total_tokens,
             str(_nonnegative_milliseconds(max(0.0, elapsed_seconds))),
+            error_classification,
             format(policy.min_rpm, ".17g"),
             format(policy.max_rpm, ".17g"),
             str(_milliseconds(policy.cooldown_after_rate_limit_seconds)),
@@ -4422,6 +4556,7 @@ class RedisBackend:
             adaptive_effective_rpm=state.get("adaptive_effective_rpm"),
             adaptive_cooldown_remaining_seconds=adaptive_cooldown_remaining_seconds,
             adaptive_window_successes=state.get("adaptive_window_successes"),
+            adaptive_window_constrained_successes=state.get("adaptive_window_constrained_successes"),
             adaptive_window_rate_limits=state.get("adaptive_window_rate_limits"),
             adaptive_window_slowdowns=state.get("adaptive_window_slowdowns"),
             adaptive_last_transition_reason=state.get("adaptive_last_transition_reason"),
@@ -4485,6 +4620,7 @@ class RedisBackend:
         adaptive_cooldown_until_ms = None
         adaptive_window_started_ms = None
         adaptive_window_successes = None
+        adaptive_window_constrained_successes = None
         adaptive_window_rate_limits = None
         adaptive_window_slowdowns = None
         adaptive_window_total_tokens = None
@@ -4497,7 +4633,7 @@ class RedisBackend:
         rate_limit_backoff_until_ms = None
         rate_limit_backoff_last_penalty_ms = None
 
-        if len(payload) > 26:
+        if len(payload) > 27:
             adaptive_target_rpm = _decode_optional_float(payload[11])
             adaptive_effective_rpm = _decode_optional_float(payload[12])
             adaptive_avg_ms_per_token = _decode_optional_float(payload[13])
@@ -4505,23 +4641,24 @@ class RedisBackend:
             adaptive_cooldown_until_ms = _decode_optional_int(payload[16])
             adaptive_window_started_ms = _decode_optional_int(payload[17])
             adaptive_window_successes = _decode_optional_int(payload[18])
-            adaptive_window_rate_limits = _decode_optional_int(payload[19])
-            adaptive_window_slowdowns = _decode_optional_int(payload[20])
-            adaptive_window_total_tokens = _decode_optional_int(payload[21])
-            adaptive_window_total_elapsed_ms = _decode_optional_int(payload[22])
-            adaptive_last_transition_ms = _decode_optional_int(payload[23])
-            adaptive_last_increase_ms = _decode_optional_int(payload[24])
-            adaptive_last_decrease_ms = _decode_optional_int(payload[25])
-            adaptive_last_transition_reason_text = _decode_text(payload[26])
+            adaptive_window_constrained_successes = _decode_optional_int(payload[19])
+            adaptive_window_rate_limits = _decode_optional_int(payload[20])
+            adaptive_window_slowdowns = _decode_optional_int(payload[21])
+            adaptive_window_total_tokens = _decode_optional_int(payload[22])
+            adaptive_window_total_elapsed_ms = _decode_optional_int(payload[23])
+            adaptive_last_transition_ms = _decode_optional_int(payload[24])
+            adaptive_last_increase_ms = _decode_optional_int(payload[25])
+            adaptive_last_decrease_ms = _decode_optional_int(payload[26])
+            adaptive_last_transition_reason_text = _decode_text(payload[27])
             adaptive_last_transition_reason = (
                 None
                 if adaptive_last_transition_reason_text == ""
                 else adaptive_last_transition_reason_text
             )
-            if len(payload) > 29:
-                rate_limit_backoff_level = _decode_optional_float(payload[27])
-                rate_limit_backoff_until_ms = _decode_optional_int(payload[28])
-                rate_limit_backoff_last_penalty_ms = _decode_optional_int(payload[29])
+            if len(payload) > 30:
+                rate_limit_backoff_level = _decode_optional_float(payload[28])
+                rate_limit_backoff_until_ms = _decode_optional_int(payload[29])
+                rate_limit_backoff_last_penalty_ms = _decode_optional_int(payload[30])
         else:
             adaptive_effective_rpm = _decode_optional_float(payload[11])
             adaptive_target_rpm = adaptive_effective_rpm
@@ -4539,6 +4676,7 @@ class RedisBackend:
             "adaptive_cooldown_until_ms": adaptive_cooldown_until_ms,
             "adaptive_window_started_ms": adaptive_window_started_ms,
             "adaptive_window_successes": adaptive_window_successes,
+            "adaptive_window_constrained_successes": adaptive_window_constrained_successes,
             "adaptive_window_rate_limits": adaptive_window_rate_limits,
             "adaptive_window_slowdowns": adaptive_window_slowdowns,
             "adaptive_window_total_tokens": adaptive_window_total_tokens,
@@ -4735,7 +4873,11 @@ class RedisBackend:
             if busy_threshold_seconds is None
             else busy_threshold_seconds
         )
-        _validate_finite_delay(busy_threshold, field_name="busy_threshold_seconds")
+        _validate_finite_delay(
+            busy_threshold,
+            field_name="busy_threshold_seconds",
+            allow_zero=True,
+        )
 
         started = time.monotonic()
         deadline = None if timeout is None else started + timeout
@@ -5110,7 +5252,11 @@ class RedisBackend:
             if busy_threshold_seconds is None
             else busy_threshold_seconds
         )
-        _validate_finite_delay(busy_threshold, field_name="busy_threshold_seconds")
+        _validate_finite_delay(
+            busy_threshold,
+            field_name="busy_threshold_seconds",
+            allow_zero=True,
+        )
 
         payload = await self._snapshot_once(model=model)
         snapshot = self._snapshot_from_payload(model=model, payload=payload)
@@ -5146,7 +5292,11 @@ class RedisBackend:
             if busy_threshold_seconds is None
             else busy_threshold_seconds
         )
-        _validate_finite_delay(busy_threshold, field_name="busy_threshold_seconds")
+        _validate_finite_delay(
+            busy_threshold,
+            field_name="busy_threshold_seconds",
+            allow_zero=True,
+        )
 
         payload = await self._estimate_once(
             model=model,

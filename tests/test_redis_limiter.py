@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 import uuid
 from typing import Any
@@ -15,6 +16,7 @@ from essential_rate_limiter import (
     ConfigurationMismatchError,
     CoordinationStateLostError,
     DistributedRateLimiter,
+    ErrorClassification,
     JobResolutionError,
     ModelBusyError,
     ModelLimits,
@@ -22,6 +24,7 @@ from essential_rate_limiter import (
     RedisLimiterSettings,
 )
 from essential_rate_limiter.redis_backend import RedisBackend
+from essential_rate_limiter_retry import RateLimitedRequest, RateLimitedRetryExecutor, RetryPolicy
 
 
 async def _redis_now_ms(redis_client: object) -> int:
@@ -113,6 +116,7 @@ def _make_fast_adaptive_settings(
             max_seconds=0.5,
             multiplier=2.0,
             decay_step_seconds=1.0,
+            min_increase_interval_seconds=0.0,
         ),
     )
 
@@ -126,12 +130,21 @@ def _make_fast_backoff_settings(
         "max_seconds": 0.5,
         "multiplier": 2.0,
         "decay_step_seconds": 1.0,
+        "min_increase_interval_seconds": 0.0,
     }
     backoff_kwargs.update(backoff_overrides)
     return RedisLimiterSettings(
         namespace=namespace,
         rate_limit_backoff=RateLimitBackoffSettings(**backoff_kwargs),
     )
+
+
+def test_rate_limit_backoff_defaults_are_production_ready() -> None:
+    settings = RateLimitBackoffSettings()
+
+    assert settings.base_seconds == pytest.approx(10.0)
+    assert settings.max_seconds == pytest.approx(60.0)
+    assert settings.min_increase_interval_seconds == pytest.approx(10.0)
 
 
 def test_normalize_redis_url_rewrites_windows_localhost() -> None:
@@ -356,7 +369,7 @@ async def test_busy_rejection_applies_shared_backoff_and_guards_active_window(
             second_until_ms = int(await redis_client.hget(state_key, "busy_backoff_until_ms"))
             second_level = float(await redis_client.hget(state_key, "busy_backoff_level"))
 
-            assert first_penalty_ms == 100
+            assert first_penalty_ms == 50
             assert request_next_free_ms >= first_until_ms
             assert first_level == pytest.approx(1.0)
             assert second_penalty_ms == first_penalty_ms
@@ -1166,6 +1179,7 @@ async def test_stats_uses_single_snapshot_payload_without_follow_up_state_read(
             1_005_000,
             1_000_100,
             8,
+            3,
             1,
             0,
             4096,
@@ -1205,6 +1219,7 @@ async def test_stats_uses_single_snapshot_payload_without_follow_up_state_read(
     assert snapshot.adaptive_effective_rpm == pytest.approx(24.0)
     assert snapshot.adaptive_cooldown_remaining_seconds == pytest.approx(5.0)
     assert snapshot.adaptive_window_successes == 8
+    assert snapshot.adaptive_window_constrained_successes == 3
     assert snapshot.adaptive_window_rate_limits == 1
     assert snapshot.adaptive_window_slowdowns == 0
     assert snapshot.adaptive_last_transition_reason == "rate_limited"
@@ -1965,6 +1980,46 @@ async def test_adaptive_mode_estimates_queue_time_without_explicit_vendor_limits
 
 
 @pytest.mark.asyncio
+async def test_adaptive_expected_duration_is_capped_by_learned_service_tokens(
+    redis_client: object,
+) -> None:
+    namespace = f"erl-adaptive-expected-duration-cap-{uuid.uuid4().hex}"
+    settings = _make_fast_adaptive_settings(
+        namespace,
+        initial_rpm=12.0,
+        min_rpm=12.0,
+        max_rpm=12.0,
+        default_ms_per_token=25.0,
+        default_service_tokens=256.0,
+        min_service_seconds=0.1,
+        min_successes_per_window=100,
+        min_window_tokens=1_000_000,
+    )
+    backend = RedisBackend.from_url("redis://localhost:6379/15", settings=settings)
+    limiter = DistributedRateLimiter(backend)
+    model = "gpt-5-adaptive-expected-duration-cap"
+    job_id = "adaptive-expected-duration-cap-1"
+    job_key = f"{namespace}:job:{job_id}"
+
+    try:
+        lease = await limiter.acquire(
+            model=model,
+            limits=ModelLimits(),
+            estimated_tokens=5_131,
+            job_id=job_id,
+        )
+
+        expected_duration_ms = int(await redis_client.hget(job_key, "expected_duration_ms"))
+
+        assert expected_duration_ms == math.ceil(25.0 * 256.0)
+
+        await lease.complete(CompletionFeedback(total_tokens=40, elapsed_seconds=0.5))
+    finally:
+        await limiter.aclose()
+        await _delete_namespace(redis_client, namespace)
+
+
+@pytest.mark.asyncio
 async def test_adaptive_running_expected_index_tracks_running_jobs(
     redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
     redis_client: object,
@@ -2396,6 +2451,204 @@ async def test_fixed_rate_limit_feedback_does_not_grow_penalty_twice_within_acti
 
 
 @pytest.mark.asyncio
+async def test_busy_rejection_backoff_waits_for_increase_interval_before_growing(
+    redis_client: object,
+) -> None:
+    namespace = f"erl-busy-backoff-interval-{uuid.uuid4().hex}"
+    settings = _make_fast_backoff_settings(
+        namespace,
+        decay_step_seconds=5.0,
+        min_increase_interval_seconds=0.2,
+    )
+    backend = RedisBackend.from_url("redis://localhost:6379/15", settings=settings)
+    limiter = DistributedRateLimiter(backend)
+    limits = ModelLimits(rpd=1)
+    model = "gpt-5-busy-backoff-interval"
+    state_key = backend._keys(model)[0]
+
+    try:
+        seed = await limiter.acquire(
+            model=model,
+            limits=limits,
+            estimated_tokens=1,
+            job_id="busy-backoff-interval-seed",
+        )
+
+        try:
+            with pytest.raises(ModelBusyError):
+                await limiter.acquire(
+                    model=model,
+                    limits=limits,
+                    estimated_tokens=1,
+                    busy_threshold_seconds=1.0,
+                    job_id="busy-backoff-interval-1",
+                )
+
+            first_penalty_ms = int(await redis_client.hget(state_key, "busy_backoff_last_penalty_ms"))
+
+            await asyncio.sleep(0.06)
+
+            with pytest.raises(ModelBusyError):
+                await limiter.acquire(
+                    model=model,
+                    limits=limits,
+                    estimated_tokens=1,
+                    busy_threshold_seconds=1.0,
+                    job_id="busy-backoff-interval-2",
+                )
+
+            second_penalty_ms = int(await redis_client.hget(state_key, "busy_backoff_last_penalty_ms"))
+            second_level = float(await redis_client.hget(state_key, "busy_backoff_level"))
+
+            await asyncio.sleep(0.2)
+
+            with pytest.raises(ModelBusyError):
+                await limiter.acquire(
+                    model=model,
+                    limits=limits,
+                    estimated_tokens=1,
+                    busy_threshold_seconds=1.0,
+                    job_id="busy-backoff-interval-3",
+                )
+
+            third_penalty_ms = int(await redis_client.hget(state_key, "busy_backoff_last_penalty_ms"))
+            third_level = float(await redis_client.hget(state_key, "busy_backoff_level"))
+
+            assert first_penalty_ms == 50
+            assert second_penalty_ms == first_penalty_ms
+            assert second_level == pytest.approx(1.0)
+            assert third_penalty_ms > second_penalty_ms
+            assert third_level > second_level
+        finally:
+            await seed.release()
+    finally:
+        await limiter.aclose()
+        await _delete_namespace(redis_client, namespace)
+
+
+@pytest.mark.asyncio
+async def test_busy_retry_to_front_waits_in_queue_after_initial_busy_rejection(
+    redis_client: object,
+) -> None:
+    namespace = f"erl-busy-retry-queue-wait-{uuid.uuid4().hex}"
+    settings = RedisLimiterSettings(
+        namespace=namespace,
+        min_poll_seconds=0.01,
+        max_poll_seconds=0.02,
+        rate_limit_backoff=RateLimitBackoffSettings(
+            base_seconds=0.05,
+            max_seconds=0.5,
+            multiplier=2.0,
+            decay_step_seconds=1.0,
+            min_increase_interval_seconds=0.0,
+        ),
+    )
+    backend = RedisBackend.from_url("redis://localhost:6379/15", settings=settings)
+    limiter = DistributedRateLimiter(backend)
+    executor = RateLimitedRetryExecutor(
+        limiter,
+        retry_policy=RetryPolicy(max_attempts=2, initial_backoff_seconds=1.0, jitter_ratio=0.0),
+    )
+    limits = ModelLimits(rpm=600, tpm=1_000_000)
+    model = "gpt-5-busy-retry-queue-wait"
+
+    try:
+        seed = await limiter.acquire(
+            model=model,
+            limits=limits,
+            estimated_tokens=1,
+            job_id="busy-retry-queue-seed",
+        )
+
+        try:
+            request = RateLimitedRequest(
+                provider_name="openai",
+                model=model,
+                limits=limits,
+                estimated_tokens=1,
+                operation_name="chat_completion",
+                busy_threshold_seconds=0.01,
+            )
+
+            started_at = time.perf_counter()
+
+            async def operation(client: object, context: Any) -> str:
+                del client, context
+                return "ok"
+
+            result = await executor.execute(object(), operation, request=request)
+            elapsed_seconds = time.perf_counter() - started_at
+
+            assert result == "ok"
+            assert elapsed_seconds >= 0.05
+        finally:
+            await seed.release()
+    finally:
+        await limiter.aclose()
+        await _delete_namespace(redis_client, namespace)
+
+
+@pytest.mark.asyncio
+async def test_fixed_rate_limit_feedback_waits_for_increase_interval_after_expiry(
+    redis_client: object,
+) -> None:
+    namespace = f"erl-fixed-backoff-interval-{uuid.uuid4().hex}"
+    settings = _make_fast_backoff_settings(
+        namespace,
+        decay_step_seconds=5.0,
+        min_increase_interval_seconds=0.2,
+    )
+    backend = RedisBackend.from_url("redis://localhost:6379/15", settings=settings)
+    limiter = DistributedRateLimiter(backend)
+    limits = ModelLimits(rpm=1_000, tpm=1_000_000)
+    model = "gpt-5-fixed-backoff-interval"
+    state_key = backend._keys(model)[0]
+
+    try:
+        first = await limiter.acquire(
+            model=model,
+            limits=limits,
+            estimated_tokens=1,
+            job_id="fixed-backoff-interval-1",
+        )
+        await first.complete(CompletionFeedback(status=CompletionStatus.RATE_LIMITED, elapsed_seconds=0.05))
+        first_penalty_ms = int(await redis_client.hget(state_key, "rate_limit_backoff_last_penalty_ms"))
+
+        await asyncio.sleep(0.06)
+
+        second = await limiter.acquire(
+            model=model,
+            limits=limits,
+            estimated_tokens=1,
+            job_id="fixed-backoff-interval-2",
+        )
+        await second.complete(CompletionFeedback(status=CompletionStatus.RATE_LIMITED, elapsed_seconds=0.05))
+        second_penalty_ms = int(await redis_client.hget(state_key, "rate_limit_backoff_last_penalty_ms"))
+        second_level = float(await redis_client.hget(state_key, "rate_limit_backoff_level"))
+
+        await asyncio.sleep(0.2)
+
+        third = await limiter.acquire(
+            model=model,
+            limits=limits,
+            estimated_tokens=1,
+            job_id="fixed-backoff-interval-3",
+        )
+        await third.complete(CompletionFeedback(status=CompletionStatus.RATE_LIMITED, elapsed_seconds=0.05))
+        third_penalty_ms = int(await redis_client.hget(state_key, "rate_limit_backoff_last_penalty_ms"))
+        third_level = float(await redis_client.hget(state_key, "rate_limit_backoff_level"))
+
+        assert first_penalty_ms == 50
+        assert second_penalty_ms == first_penalty_ms
+        assert second_level == pytest.approx(1.0)
+        assert third_penalty_ms > second_penalty_ms
+        assert third_level > second_level
+    finally:
+        await limiter.aclose()
+        await _delete_namespace(redis_client, namespace)
+
+
+@pytest.mark.asyncio
 async def test_fixed_stats_eta_includes_shared_backoff_clock(
     redis_client: object,
 ) -> None:
@@ -2478,7 +2731,7 @@ async def test_fixed_rate_limit_feedback_honors_provider_retry_after_override(
 
 
 @pytest.mark.asyncio
-async def test_fixed_success_feedback_honors_provider_wait_hint(
+async def test_fixed_success_feedback_does_not_block_request_clock(
     redis_client: object,
 ) -> None:
     namespace = f"erl-fixed-provider-wait-hint-{uuid.uuid4().hex}"
@@ -2509,8 +2762,8 @@ async def test_fixed_success_feedback_honors_provider_wait_hint(
         request_next_free_ms = int(await redis_client.hget(state_key, "request_next_free_ms"))
         snapshot = await limiter.snapshot(model=model)
 
-        assert request_next_free_ms >= before_now_ms + 800
-        assert snapshot.next_request_free_in_seconds > 0.7
+        assert request_next_free_ms < before_now_ms + 800
+        assert snapshot.next_request_free_in_seconds < 0.2
         assert snapshot.rate_limit_backoff_remaining_seconds in (None, pytest.approx(0.0, abs=0.05))
     finally:
         await limiter.aclose()
@@ -2522,7 +2775,11 @@ async def test_fixed_rate_limit_backoff_penalty_decays_after_quiet_period(
     redis_client: object,
 ) -> None:
     namespace = f"erl-fixed-backoff-decay-{uuid.uuid4().hex}"
-    settings = _make_fast_backoff_settings(namespace, decay_step_seconds=0.5)
+    settings = _make_fast_backoff_settings(
+        namespace,
+        decay_step_seconds=5.0,
+        min_increase_interval_seconds=1.0,
+    )
     backend = RedisBackend.from_url("redis://localhost:6379/15", settings=settings)
     limiter = DistributedRateLimiter(backend)
     limits = ModelLimits(rpm=1_000, tpm=1_000_000)
@@ -2537,6 +2794,8 @@ async def test_fixed_rate_limit_backoff_penalty_decays_after_quiet_period(
             job_id="fixed-backoff-decay-1",
         )
         await first.complete(CompletionFeedback(status=CompletionStatus.RATE_LIMITED, elapsed_seconds=0.05))
+
+        await asyncio.sleep(1.05)
 
         second = await limiter.acquire(
             model=model,
@@ -2559,6 +2818,7 @@ async def test_fixed_rate_limit_backoff_penalty_decays_after_quiet_period(
         await third.complete(CompletionFeedback(status=CompletionStatus.RATE_LIMITED, elapsed_seconds=0.05))
         decayed_penalty_ms = int(await redis_client.hget(state_key, "rate_limit_backoff_last_penalty_ms"))
 
+        assert second_penalty_ms > 50
         assert decayed_penalty_ms < second_penalty_ms
     finally:
         await limiter.aclose()
@@ -2618,6 +2878,88 @@ async def test_adaptive_rate_limit_feedback_reduces_rpm_and_extends_request_cloc
 
 
 @pytest.mark.asyncio
+async def test_adaptive_provider_error_feedback_reduces_rpm_without_cooldown(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+) -> None:
+    limiter_one, _, _, redis_client = redis_limiters
+    limits = ModelLimits()
+    model = "gpt-5-adaptive-error"
+    state_key = limiter_one._backend._keys(model)[0]
+
+    lease = await limiter_one.acquire(
+        model=model,
+        limits=limits,
+        estimated_tokens=10,
+        job_id="adaptive-error-1",
+    )
+    before_target_rpm = float(await redis_client.hget(state_key, "adaptive_target_rpm"))
+    before_effective_rpm = float(await redis_client.hget(state_key, "adaptive_effective_rpm"))
+    before_next_free_ms = int(await redis_client.hget(state_key, "request_next_free_ms"))
+
+    await lease.complete(
+        CompletionFeedback(
+            status=CompletionStatus.ERROR,
+            elapsed_seconds=0.5,
+            error_classification=ErrorClassification.PROVIDER_TRANSIENT,
+        )
+    )
+
+    after_target_rpm = float(await redis_client.hget(state_key, "adaptive_target_rpm"))
+    after_effective_rpm = float(await redis_client.hget(state_key, "adaptive_effective_rpm"))
+    after_next_free_ms = int(await redis_client.hget(state_key, "request_next_free_ms"))
+    cooldown_until_ms = int(await redis_client.hget(state_key, "adaptive_cooldown_until_ms"))
+    snapshot = await limiter_one.snapshot(model=model)
+
+    assert after_target_rpm < before_target_rpm
+    assert after_effective_rpm < before_effective_rpm
+    assert after_next_free_ms == before_next_free_ms
+    assert cooldown_until_ms == 0
+    assert snapshot.adaptive_cooldown_remaining_seconds == pytest.approx(0.0)
+    assert snapshot.adaptive_last_transition_reason == "provider_error"
+    assert snapshot.adaptive_window_successes == 0
+    assert snapshot.adaptive_window_constrained_successes == 0
+
+
+@pytest.mark.asyncio
+async def test_adaptive_caller_error_feedback_does_not_reduce_rpm(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+) -> None:
+    limiter_one, _, _, redis_client = redis_limiters
+    limits = ModelLimits()
+    model = "gpt-5-adaptive-caller-error"
+    state_key = limiter_one._backend._keys(model)[0]
+
+    lease = await limiter_one.acquire(
+        model=model,
+        limits=limits,
+        estimated_tokens=10,
+        job_id="adaptive-caller-error-1",
+    )
+    before_target_rpm = float(await redis_client.hget(state_key, "adaptive_target_rpm"))
+    before_effective_rpm = float(await redis_client.hget(state_key, "adaptive_effective_rpm"))
+
+    await lease.complete(
+        CompletionFeedback(
+            status=CompletionStatus.ERROR,
+            elapsed_seconds=0.5,
+            error_classification=ErrorClassification.CALLER,
+        )
+    )
+
+    snapshot = await limiter_one.snapshot(model=model)
+
+    assert float(await redis_client.hget(state_key, "adaptive_target_rpm")) == pytest.approx(
+        before_target_rpm
+    )
+    assert float(await redis_client.hget(state_key, "adaptive_effective_rpm")) == pytest.approx(
+        before_effective_rpm
+    )
+    assert snapshot.adaptive_last_transition_reason == "init"
+    assert snapshot.adaptive_window_successes == 0
+    assert snapshot.adaptive_window_constrained_successes == 0
+
+
+@pytest.mark.asyncio
 async def test_adaptive_rate_limit_feedback_honors_provider_retry_after_override(
     redis_client: object,
 ) -> None:
@@ -2664,7 +3006,7 @@ async def test_adaptive_rate_limit_feedback_honors_provider_retry_after_override
 
 
 @pytest.mark.asyncio
-async def test_adaptive_success_feedback_honors_provider_wait_hint(
+async def test_adaptive_success_feedback_does_not_block_request_clock(
     redis_client: object,
 ) -> None:
     namespace = f"erl-adaptive-provider-wait-hint-{uuid.uuid4().hex}"
@@ -2682,7 +3024,7 @@ async def test_adaptive_success_feedback_honors_provider_wait_hint(
             estimated_tokens=10,
             job_id="adaptive-provider-wait-hint-1",
         )
-        before_now_ms = await _redis_now_ms(redis_client)
+        before_request_next_free_ms = int(await redis_client.hget(state_key, "request_next_free_ms"))
 
         await lease.complete(
             CompletionFeedback(
@@ -2696,9 +3038,9 @@ async def test_adaptive_success_feedback_honors_provider_wait_hint(
         cooldown_until_ms = int(await redis_client.hget(state_key, "adaptive_cooldown_until_ms"))
         snapshot = await limiter.snapshot(model=model)
 
-        assert request_next_free_ms >= before_now_ms + 800
+        assert request_next_free_ms <= before_request_next_free_ms
         assert cooldown_until_ms <= request_next_free_ms
-        assert snapshot.next_request_free_in_seconds > 0.7
+        assert snapshot.next_request_free_in_seconds > 0.0
     finally:
         await limiter.aclose()
         await _delete_namespace(redis_client, namespace)
@@ -2767,52 +3109,73 @@ async def test_adaptive_rate_limit_feedback_respects_min_decrease_interval(
 
 
 @pytest.mark.asyncio
-async def test_adaptive_window_increases_target_once_per_interval_and_bounds_effective_step(
+async def test_adaptive_window_increases_target_only_after_admission_pressure_and_bounds_effective_step(
     redis_client: object,
 ) -> None:
-    namespace = f"erl-adaptive-window-{uuid.uuid4().hex}"
-    settings = _make_fast_adaptive_settings(namespace)
+    namespace = f"erl-adaptive-pressure-window-{uuid.uuid4().hex}"
+    settings = _make_fast_adaptive_settings(
+        namespace,
+        initial_rpm=1_200.0,
+        min_rpm=1_200.0,
+        max_rpm=2_000.0,
+        increase_interval_seconds=0.2,
+        min_successes_per_window=1,
+        min_window_tokens=1,
+    )
     backend = RedisBackend.from_url(
         "redis://localhost:6379/15",
         settings=settings,
     )
     limiter = DistributedRateLimiter(backend)
     limits = ModelLimits()
-    model = "gpt-5-adaptive-window"
+    model = "gpt-5-adaptive-pressure-window"
     state_key = backend._keys(model)[0]
     policy = settings.adaptive_policy
 
     try:
-        initial_effective_rpm = None
-        target_after_first_success = None
-        for attempt in range(3):
-            lease = await limiter.acquire(
-                model=model,
-                limits=limits,
-                estimated_tokens=10,
-                job_id=f"adaptive-window-{attempt + 1}",
-            )
-            if attempt == 0:
-                initial_effective_rpm = float(
-                    await redis_client.hget(state_key, "adaptive_effective_rpm")
-                )
+        first = await limiter.acquire(
+            model=model,
+            limits=limits,
+            estimated_tokens=10,
+            job_id="adaptive-pressure-window-1",
+        )
+        initial_effective_rpm = float(await redis_client.hget(state_key, "adaptive_effective_rpm"))
 
-            await lease.complete(CompletionFeedback(total_tokens=10, elapsed_seconds=0.2))
-            await redis_client.hset(state_key, mapping={"request_next_free_ms": 0})
+        assert first.waited_seconds == pytest.approx(0.0, abs=0.03)
+        await first.complete(CompletionFeedback(total_tokens=10, elapsed_seconds=0.05))
 
-            current_target_rpm = float(await redis_client.hget(state_key, "adaptive_target_rpm"))
-            current_effective_rpm = float(
-                await redis_client.hget(state_key, "adaptive_effective_rpm")
-            )
-            if attempt == 0:
-                target_after_first_success = current_target_rpm
-                assert target_after_first_success > initial_effective_rpm
-                assert current_effective_rpm == pytest.approx(initial_effective_rpm)
-            else:
-                assert current_target_rpm == pytest.approx(target_after_first_success)
-                assert current_effective_rpm == pytest.approx(initial_effective_rpm)
+        after_first_target_rpm = float(await redis_client.hget(state_key, "adaptive_target_rpm"))
+        assert after_first_target_rpm == pytest.approx(initial_effective_rpm)
 
-        assert initial_effective_rpm is not None
+        second = await limiter.acquire(
+            model=model,
+            limits=limits,
+            estimated_tokens=10,
+            job_id="adaptive-pressure-window-2",
+        )
+        assert second.waited_seconds > 0.02
+        await second.complete(CompletionFeedback(total_tokens=10, elapsed_seconds=0.05))
+
+        target_after_second_success = float(await redis_client.hget(state_key, "adaptive_target_rpm"))
+        effective_after_second_success = float(
+            await redis_client.hget(state_key, "adaptive_effective_rpm")
+        )
+        assert target_after_second_success > initial_effective_rpm
+        assert effective_after_second_success == pytest.approx(initial_effective_rpm)
+
+        third = await limiter.acquire(
+            model=model,
+            limits=limits,
+            estimated_tokens=10,
+            job_id="adaptive-pressure-window-3",
+        )
+        assert third.waited_seconds > 0.02
+        await third.complete(CompletionFeedback(total_tokens=10, elapsed_seconds=0.05))
+
+        assert float(await redis_client.hget(state_key, "adaptive_target_rpm")) == pytest.approx(
+            target_after_second_success
+        )
+
         await asyncio.sleep(policy.increase_interval_seconds + 0.02)
         await limiter.snapshot(model=model)
 
@@ -2883,7 +3246,7 @@ async def test_adaptive_stale_success_window_is_discarded_before_upward_transiti
 
 
 @pytest.mark.asyncio
-async def test_adaptive_low_throughput_successes_can_promote_after_interval_gap(
+async def test_adaptive_low_throughput_successes_do_not_promote_without_admission_pressure(
     redis_client: object,
 ) -> None:
     namespace = f"erl-adaptive-low-throughput-{uuid.uuid4().hex}"
@@ -2906,6 +3269,7 @@ async def test_adaptive_low_throughput_successes_can_promote_after_interval_gap(
     policy = settings.adaptive_policy
 
     try:
+        initial_target_rpm = None
         for attempt in range(2):
             lease = await limiter.acquire(
                 model=model,
@@ -2913,15 +3277,21 @@ async def test_adaptive_low_throughput_successes_can_promote_after_interval_gap(
                 estimated_tokens=10,
                 job_id=f"adaptive-low-throughput-{attempt + 1}",
             )
+            assert lease.waited_seconds == pytest.approx(0.0, abs=0.03)
+            if attempt == 0:
+                initial_target_rpm = float(await redis_client.hget(state_key, "adaptive_target_rpm"))
             await lease.complete(CompletionFeedback(total_tokens=10, elapsed_seconds=0.2))
 
             if attempt == 0:
                 await asyncio.sleep(policy.increase_interval_seconds + 0.02)
                 await redis_client.hset(state_key, mapping={"request_next_free_ms": 0})
 
-        assert float(await redis_client.hget(state_key, "adaptive_target_rpm")) > policy.initial_rpm
-        assert int(await redis_client.hget(state_key, "adaptive_window_successes")) == 0
-        assert int(await redis_client.hget(state_key, "adaptive_window_total_tokens")) == 0
+        assert initial_target_rpm is not None
+        assert float(await redis_client.hget(state_key, "adaptive_target_rpm")) == pytest.approx(
+            initial_target_rpm
+        )
+        assert int(await redis_client.hget(state_key, "adaptive_window_successes")) == 2
+        assert int(await redis_client.hget(state_key, "adaptive_window_total_tokens")) == 20
     finally:
         await limiter.aclose()
         await _delete_namespace(redis_client, namespace)

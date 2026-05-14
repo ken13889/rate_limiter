@@ -18,6 +18,15 @@ class CompletionStatus(str, Enum):
     RATE_LIMITED = "rate_limited"
 
 
+class ErrorClassification(str, Enum):
+    PROVIDER_TRANSIENT = "provider_transient"
+    PROVIDER_OVERLOADED = "provider_overloaded"
+    PROVIDER_PERMANENT = "provider_permanent"
+    CALLER = "caller"
+    INTERNAL = "internal"
+    UNKNOWN = "unknown"
+
+
 @dataclass(frozen=True, slots=True)
 class LeaseInfo:
     job_id: str
@@ -34,6 +43,7 @@ class CompletionFeedback:
     total_tokens: int | None = None
     elapsed_seconds: float | None = None
     rate_limit_retry_after_seconds: float | None = None
+    error_classification: ErrorClassification | None = None
 
     def __post_init__(self) -> None:
         if self.output_tokens is not None and self.output_tokens < 0:
@@ -56,6 +66,8 @@ class CompletionFeedback:
                 raise ValueError("rate_limit_retry_after_seconds must be finite")
             if self.rate_limit_retry_after_seconds < 0:
                 raise ValueError("rate_limit_retry_after_seconds must be >= 0")
+        if self.status == CompletionStatus.SUCCESS and self.error_classification is not None:
+            raise ValueError("error_classification must be omitted for successful feedback")
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +135,7 @@ class ModelQueueStats:
     next_token_free_in_seconds: float
     next_day_free_in_seconds: float
     warnings: tuple[ModelQueueWarning, ...]
+    adaptive_window_constrained_successes: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +151,7 @@ class ModelSnapshot:
     adaptive_effective_rpm: float | None = None
     adaptive_cooldown_remaining_seconds: float | None = None
     adaptive_window_successes: int | None = None
+    adaptive_window_constrained_successes: int | None = None
     adaptive_window_rate_limits: int | None = None
     adaptive_window_slowdowns: int | None = None
     adaptive_last_transition_reason: str | None = None

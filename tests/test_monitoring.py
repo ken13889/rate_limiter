@@ -118,6 +118,7 @@ async def test_collect_model_queue_stats_returns_usage_stats_and_warnings() -> N
                     next_request_free_in_seconds=12.0,
                     next_token_free_in_seconds=45.0,
                     next_day_free_in_seconds=0.0,
+                    adaptive_window_constrained_successes=2,
                 )
             ],
             "gpt-5-nano": [
@@ -157,6 +158,7 @@ async def test_collect_model_queue_stats_returns_usage_stats_and_warnings() -> N
     assert mini.running_count == 3
     assert mini.eta_seconds == pytest.approx(90.0)
     assert mini.next_token_free_in_seconds == pytest.approx(45.0)
+    assert mini.adaptive_window_constrained_successes == 2
     assert [warning.kind for warning in mini.warnings] == [
         QueueWarningKind.QUEUE_LENGTH,
         QueueWarningKind.ETA_SECONDS,
@@ -189,6 +191,7 @@ async def test_collect_model_queue_stats_prefers_combined_stats_backend() -> Non
                     next_request_free_in_seconds=4.0,
                     next_token_free_in_seconds=9.0,
                     next_day_free_in_seconds=0.0,
+                    adaptive_window_constrained_successes=1,
                 ),
             )
         }
@@ -211,6 +214,7 @@ async def test_collect_model_queue_stats_prefers_combined_stats_backend() -> Non
     assert mini.running_count == 2
     assert mini.eta_seconds == pytest.approx(30.0)
     assert mini.next_token_free_in_seconds == pytest.approx(9.0)
+    assert mini.adaptive_window_constrained_successes == 1
     assert backend.stats_calls == ["gpt-5-mini"]
 
 

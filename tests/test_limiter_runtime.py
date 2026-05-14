@@ -11,6 +11,7 @@ from essential_rate_limiter import (
     CompletionFeedback,
     CompletionStatus,
     DistributedRateLimiter,
+    ErrorClassification,
     LeaseInfo,
     LeaseLostError,
     ModelLimits,
@@ -505,7 +506,40 @@ async def test_aclose_waits_for_background_cleanup_tasks() -> None:
     await close_task
 
     assert lease.cleanup_finished.is_set()
-    assert lease.cleanup_calls == [CompletionFeedback(status=CompletionStatus.ERROR)]
+    assert lease.cleanup_calls == [
+        CompletionFeedback(
+            status=CompletionStatus.ERROR,
+            error_classification=ErrorClassification.CALLER,
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_aclose_preserves_provider_error_classification_for_background_cleanup() -> None:
+    lease = _CleanupCompletionLeaseStub()
+    limiter = DistributedRateLimiter(_BackendStub(lease))
+
+    async def operation() -> None:
+        raise ConnectionError("provider boom")
+
+    with pytest.raises(ConnectionError, match="provider boom"):
+        await limiter.run(
+            model="gpt-5-mini",
+            limits=ModelLimits(rpm=60),
+            estimated_tokens=1,
+            operation=operation,
+        )
+
+    await asyncio.wait_for(lease.cleanup_started.wait(), timeout=1.0)
+    lease.allow_cleanup_finish.set()
+    await limiter.aclose()
+
+    assert lease.cleanup_calls == [
+        CompletionFeedback(
+            status=CompletionStatus.ERROR,
+            error_classification=ErrorClassification.PROVIDER_TRANSIENT,
+        )
+    ]
 
 
 @pytest.mark.asyncio

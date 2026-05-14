@@ -21,6 +21,7 @@ from .limiter import DistributedRateLimiter
 from .monitoring import collect_model_queue_stats, poll_model_queue_stats
 from .types import (
     CompletionFeedback,
+    ErrorClassification,
     CompletionStatus,
     LeaseInfo,
     ModelQueueEstimate,
@@ -43,6 +44,7 @@ __all__ = [
     "AcquireTimeoutError",
     "AdaptivePolicySettings",
     "CompletionFeedback",
+    "ErrorClassification",
     "CompletionStatus",
     "ConfigurationMismatchError",
     "CoordinationStateLostError",

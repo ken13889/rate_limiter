@@ -122,6 +122,7 @@ async def collect_model_queue_stats(
             next_token_free_in_seconds=snapshot.next_token_free_in_seconds,
             next_day_free_in_seconds=snapshot.next_day_free_in_seconds,
             warnings=warnings,
+            adaptive_window_constrained_successes=snapshot.adaptive_window_constrained_successes,
         )
     return results
 
