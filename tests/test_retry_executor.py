@@ -10,11 +10,12 @@ from typing import Any
 
 import pytest
 
-from essential_rate_limiter import CompletionFeedback, CompletionStatus, ErrorClassification, ModelLimits
-from essential_rate_limiter.errors import ModelBusyError
-from essential_rate_limiter_retry import (
-    AttemptContext,
+from essential_rate_limiter import (
+    CompletionFeedback,
+    CompletionStatus,
+    ErrorClassification,
     LokiJsonFormatter,
+    ModelLimits,
     NoOpRetryMetrics,
     RateLimitedRequest,
     RateLimitedRetryExecutor,
@@ -27,6 +28,8 @@ from essential_rate_limiter_retry import (
     default_exception_feedback,
     default_result_feedback,
 )
+from essential_rate_limiter.errors import ModelBusyError
+from essential_rate_limiter.retry import AttemptContext
 
 
 @dataclass(slots=True)
@@ -280,6 +283,27 @@ def test_default_exception_classifier_marks_connection_reset_as_provider_transie
     assert decision.error_classification == ErrorClassification.PROVIDER_TRANSIENT
 
 
+def test_default_exception_classifier_marks_insufficient_quota_as_provider_permanent() -> None:
+    response = _ResponseStub(
+        status_code=429,
+        payload={
+            "type": "insufficient_quota",
+            "code": "insufficient_quota",
+            "message": "You exceeded your current quota.",
+        },
+    )
+
+    decision = default_exception_classifier(
+        _HTTPStatusErrorStub(response),
+        _attempt_context(),
+    )
+
+    assert decision.retryable is False
+    assert decision.user_code == "quota_exhausted"
+    assert decision.completion_status == CompletionStatus.ERROR
+    assert decision.error_classification == ErrorClassification.PROVIDER_PERMANENT
+
+
 def test_default_result_feedback_does_not_extract_success_wait_hint() -> None:
     feedback = default_result_feedback(
         {
@@ -427,6 +451,40 @@ async def test_execute_does_not_retry_non_network_os_error() -> None:
     assert limiter.acquire_calls == 1
     assert exc_info.value.code == "request_failed"
     assert exc_info.value.retryable is False
+
+
+@pytest.mark.asyncio
+async def test_execute_does_not_retry_insufficient_quota_429() -> None:
+    lease = _LeaseStub(waited_seconds=0.0)
+    limiter = _LimiterStub(leases=[lease, _LeaseStub(waited_seconds=0.0)])
+    executor = RateLimitedRetryExecutor(
+        limiter,
+        retry_policy=RetryPolicy(max_attempts=2, initial_backoff_seconds=0.0),
+    )
+    response = _ResponseStub(
+        status_code=429,
+        payload={
+            "error": {
+                "type": "insufficient_quota",
+                "code": "insufficient_quota",
+                "message": "You exceeded your current quota.",
+            }
+        },
+    )
+
+    async def operation(client: object, context: Any) -> str:
+        del client, context
+        raise _HTTPStatusErrorStub(response)
+
+    with pytest.raises(UserVisibleError) as exc_info:
+        await executor.execute(object(), operation, request=_request())
+
+    assert limiter.acquire_calls == 1
+    assert exc_info.value.code == "quota_exhausted"
+    assert exc_info.value.retryable is False
+    assert lease.completions[0] is not None
+    assert lease.completions[0].status == CompletionStatus.ERROR
+    assert lease.completions[0].error_classification == ErrorClassification.PROVIDER_PERMANENT
 
 
 @pytest.mark.asyncio
@@ -1265,7 +1323,7 @@ async def test_execute_stream_never_started_does_not_emit_job_metrics() -> None:
 def test_loki_json_formatter_serializes_extra_fields() -> None:
     formatter = LokiJsonFormatter()
     record = logging.LogRecord(
-        name="essential_rate_limiter_retry",
+        name="essential_rate_limiter.retry",
         level=logging.INFO,
         pathname=__file__,
         lineno=1,

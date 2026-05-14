@@ -56,11 +56,10 @@ include = [
   "/LICENSE",
   "/README.md",
   "/src/essential_rate_limiter",
-  "/src/essential_rate_limiter_retry",
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/essential_rate_limiter", "src/essential_rate_limiter_retry"]
+packages = ["src/essential_rate_limiter"]
 
 [tool.pytest.ini_options]
 addopts = "-q"
@@ -81,4 +80,4 @@ select = ["E", "F", "I", "UP", "B", "ASYNC", "RUF"]
 python_version = "3.10"
 strict = true
 mypy_path = "src"
-packages = ["essential_rate_limiter", "essential_rate_limiter_retry"]
+packages = ["essential_rate_limiter"]

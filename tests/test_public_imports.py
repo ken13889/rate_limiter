@@ -6,29 +6,27 @@ from essential_rate_limiter import (
     CompletionStatus,
     DistributedRateLimiter,
     JobResolutionError,
+    LokiJsonFormatter,
     ModelBusyError,
     ModelLimits,
-    RateLimitBackoffSettings,
-    RedisLimiterSettings,
-    __version__,
-    poll_model_queue_stats,
-)
-from essential_rate_limiter_retry import (
-    LokiJsonFormatter,
     NoOpRetryMetrics,
     NoOpSpanRecorder,
     PrometheusRetryMetrics,
     RateLimitedRequest,
     RateLimitedRetryExecutor,
+    RateLimitBackoffSettings,
     RetryExhaustedError,
     RetryPolicy,
+    RedisLimiterSettings,
     StreamInterruptedError,
     TempoSpanRecorder,
     UserVisibleError,
+    __version__,
     default_exception_classifier,
     default_exception_feedback,
     default_result_feedback,
     maybe_tempo_span_recorder,
+    poll_model_queue_stats,
 )
 
 
@@ -40,14 +38,20 @@ def test_top_level_import_surface_is_available() -> None:
     assert JobResolutionError.__name__ == "JobResolutionError"
     assert ModelBusyError.__name__ == "ModelBusyError"
     assert ModelLimits.__name__ == "ModelLimits"
+    assert RateLimitedRequest.__name__ == "RateLimitedRequest"
+    assert RateLimitedRetryExecutor.__name__ == "RateLimitedRetryExecutor"
     assert RateLimitBackoffSettings.__name__ == "RateLimitBackoffSettings"
     assert RedisLimiterSettings.__name__ == "RedisLimiterSettings"
+    assert RetryExhaustedError.__name__ == "RetryExhaustedError"
+    assert RetryPolicy.__name__ == "RetryPolicy"
+    assert StreamInterruptedError.__name__ == "StreamInterruptedError"
+    assert UserVisibleError.__name__ == "UserVisibleError"
     assert poll_model_queue_stats.__name__ == "poll_model_queue_stats"
     assert isinstance(__version__, str)
     assert __version__
 
 
-def test_retry_package_import_surface_is_available() -> None:
+def test_retry_surface_is_available_from_main_package() -> None:
     assert RateLimitedRetryExecutor.__name__ == "RateLimitedRetryExecutor"
     assert RateLimitedRequest.__name__ == "RateLimitedRequest"
     assert RetryPolicy.__name__ == "RetryPolicy"

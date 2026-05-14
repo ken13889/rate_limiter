@@ -27,15 +27,13 @@ from essential_rate_limiter import (  # noqa: E402
     CompletionFeedback,
     DistributedRateLimiter,
     ModelLimits,
-    RateLimitBackoffSettings,
-    RedisLimiterSettings,
-)
-from essential_rate_limiter_retry import (  # noqa: E402
     RateLimitedRequest,
     RateLimitedRetryExecutor,
+    RateLimitBackoffSettings,
+    RedisLimiterSettings,
     RetryPolicy,
 )
-import essential_rate_limiter_retry.executor as retry_executor_module  # noqa: E402
+import essential_rate_limiter.retry as retry_executor_module  # noqa: E402
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
 DEFAULT_OUTPUT_ROOT = ROOT / "cookbook" / "artifacts" / "live_gemini_retry"

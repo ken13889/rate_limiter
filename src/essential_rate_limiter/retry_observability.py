@@ -4,7 +4,7 @@ import json
 import logging
 import time
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from typing import Any, Protocol
 
 
@@ -275,7 +275,7 @@ class NoOpSpanRecorder:
 class TempoSpanRecorder:
     """OpenTelemetry span adapter for Grafana Tempo."""
 
-    def __init__(self, *, tracer_name: str = "essential_rate_limiter_retry") -> None:
+    def __init__(self, *, tracer_name: str = "essential_rate_limiter.retry") -> None:
         try:
             from opentelemetry import trace
         except Exception as exc:  # pragma: no cover - depends on optional dependency
@@ -295,7 +295,7 @@ class TempoSpanRecorder:
 def maybe_tempo_span_recorder(
     *,
     enabled: bool,
-    tracer_name: str = "essential_rate_limiter_retry",
+    tracer_name: str = "essential_rate_limiter.retry",
 ) -> SpanRecorder:
     if not enabled:
         return NoOpSpanRecorder()

@@ -543,6 +543,49 @@ async def test_aclose_preserves_provider_error_classification_for_background_cle
 
 
 @pytest.mark.asyncio
+async def test_run_preserves_provider_retry_after_for_background_cleanup() -> None:
+    lease = _CleanupCompletionLeaseStub()
+    limiter = DistributedRateLimiter(_BackendStub(lease))
+
+    class _ResponseStub:
+        status_code = 429
+        headers = {"retry-after": "3.5"}
+
+        def json(self) -> dict[str, object]:
+            return {"error": {"message": "retry later"}}
+
+    class _HTTPStatusErrorStub(Exception):
+        def __init__(self) -> None:
+            super().__init__("http 429")
+            self.response = _ResponseStub()
+            self.status_code = 429
+
+    async def operation() -> None:
+        raise _HTTPStatusErrorStub()
+
+    with pytest.raises(_HTTPStatusErrorStub):
+        await limiter.run(
+            model="gpt-5-mini",
+            limits=ModelLimits(rpm=60),
+            estimated_tokens=1,
+            operation=operation,
+        )
+
+    await asyncio.wait_for(lease.cleanup_started.wait(), timeout=1.0)
+    lease.allow_cleanup_finish.set()
+    await limiter.aclose()
+
+    assert lease.cleanup_calls == [
+        CompletionFeedback(
+            status=CompletionStatus.RATE_LIMITED,
+            elapsed_seconds=0.0,
+            rate_limit_retry_after_seconds=3.5,
+            error_classification=ErrorClassification.PROVIDER_OVERLOADED,
+        )
+    ]
+
+
+@pytest.mark.asyncio
 async def test_slot_operation_error_does_not_wait_for_slow_release() -> None:
     lease = _LeaseStub(release_delay_seconds=0.2)
     limiter = DistributedRateLimiter(_BackendStub(lease))

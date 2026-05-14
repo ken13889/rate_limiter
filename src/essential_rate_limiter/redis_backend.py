@@ -697,7 +697,6 @@ if busy_threshold_ms > 0 and caller_eta_ms > busy_threshold_ms then
     redis.call("ZREM", standard_key, job_id)
     redis.call("ZREM", queued_lease_key, job_id)
     redis.call("DEL", job_key)
-    apply_shared_busy_backoff()
     refresh_ttls()
     return { "busy", caller_eta_ms, position or "", priority_depth, standard_depth }
 end
@@ -1850,7 +1849,6 @@ if busy_threshold_ms > 0 and caller_eta_ms > busy_threshold_ms then
     redis.call("ZREM", standard_key, job_id)
     redis.call("ZREM", queued_lease_key, job_id)
     redis.call("DEL", job_key)
-    apply_shared_busy_backoff()
     refresh_ttls()
     return { "busy", caller_eta_ms, position or "", priority_depth, standard_depth }
 end
@@ -2866,7 +2864,9 @@ local function update_adaptive_state()
             set_transition(reduced_rpm, reduced_effective_rpm, "provider_error")
             redis.call("HSET", state_key, "adaptive_last_decrease_ms", now_ms)
         end
-        reset_adaptive_window(now_ms)
+        if provider_caused_error then
+            reset_adaptive_window(now_ms)
+        end
         return
     end
 end

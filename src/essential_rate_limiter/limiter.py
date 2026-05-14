@@ -9,6 +9,7 @@ from typing import Any, TypeVar, cast
 
 from .config import ModelLimits, RedisLimiterSettings
 from .redis_backend import RedisBackend, RedisLease
+from .retry import _feedback_for_exception
 from .types import (
     CompletionFeedback,
     CompletionStatus,
@@ -24,45 +25,8 @@ T = TypeVar("T")
 LOGGER = logging.getLogger("essential_rate_limiter")
 
 
-def _http_status_code(exc: BaseException) -> int | None:
-    status_code = getattr(exc, "status_code", None)
-    if isinstance(status_code, int):
-        return status_code
-    response = getattr(exc, "response", None)
-    response_status = getattr(response, "status_code", None)
-    if isinstance(response_status, int):
-        return response_status
-    return None
-
-
 def _exception_feedback(exc: BaseException) -> CompletionFeedback:
-    status_code = _http_status_code(exc)
-    if status_code == 429:
-        return CompletionFeedback(
-            status=CompletionStatus.RATE_LIMITED,
-            error_classification=ErrorClassification.PROVIDER_OVERLOADED,
-        )
-    if isinstance(exc, (ConnectionError, TimeoutError, asyncio.TimeoutError)) or (
-        isinstance(status_code, int) and status_code in {408, 425, 500, 502, 503, 504}
-    ):
-        return CompletionFeedback(
-            status=CompletionStatus.ERROR,
-            error_classification=ErrorClassification.PROVIDER_TRANSIENT,
-        )
-    if isinstance(status_code, int) and 400 <= status_code < 500:
-        return CompletionFeedback(
-            status=CompletionStatus.ERROR,
-            error_classification=ErrorClassification.CALLER,
-        )
-    if isinstance(exc, (ValueError, TypeError)):
-        return CompletionFeedback(
-            status=CompletionStatus.ERROR,
-            error_classification=ErrorClassification.CALLER,
-        )
-    return CompletionFeedback(
-        status=CompletionStatus.ERROR,
-        error_classification=ErrorClassification.UNKNOWN,
-    )
+    return _feedback_for_exception(exc)
 
 
 def _background_cleanup_task(

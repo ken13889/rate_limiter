@@ -19,6 +19,25 @@ from .errors import (
 )
 from .limiter import DistributedRateLimiter
 from .monitoring import collect_model_queue_stats, poll_model_queue_stats
+from .retry import (
+    AttemptContext,
+    RateLimitedRequest,
+    RateLimitedRetryExecutor,
+    RetryDecision,
+    RetryPolicy,
+    default_exception_classifier,
+    default_exception_feedback,
+    default_result_feedback,
+)
+from .retry_errors import RetryExhaustedError, StreamInterruptedError, UserVisibleError
+from .retry_observability import (
+    LokiJsonFormatter,
+    NoOpRetryMetrics,
+    NoOpSpanRecorder,
+    PrometheusRetryMetrics,
+    TempoSpanRecorder,
+    maybe_tempo_span_recorder,
+)
 from .types import (
     CompletionFeedback,
     ErrorClassification,
@@ -43,6 +62,7 @@ except PackageNotFoundError:
 __all__ = [
     "AcquireTimeoutError",
     "AdaptivePolicySettings",
+    "AttemptContext",
     "CompletionFeedback",
     "ErrorClassification",
     "CompletionStatus",
@@ -54,6 +74,7 @@ __all__ = [
     "LeaseInfo",
     "LeaseLostError",
     "LeaseNotFoundError",
+    "LokiJsonFormatter",
     "ModelBusyError",
     "ModelLimits",
     "ModelQueueEstimate",
@@ -62,13 +83,28 @@ __all__ = [
     "ModelQueueStats",
     "ModelQueueWarning",
     "ModelSnapshot",
+    "NoOpRetryMetrics",
+    "NoOpSpanRecorder",
     "QueueEstimate",
     "QueuePriority",
     "QueueWarningKind",
+    "PrometheusRetryMetrics",
+    "RateLimitedRequest",
+    "RateLimitedRetryExecutor",
     "RateLimitBackoffSettings",
     "RateLimiterError",
+    "RetryDecision",
+    "RetryExhaustedError",
+    "RetryPolicy",
     "RedisLimiterSettings",
+    "StreamInterruptedError",
+    "TempoSpanRecorder",
+    "UserVisibleError",
     "__version__",
     "collect_model_queue_stats",
+    "default_exception_classifier",
+    "default_exception_feedback",
+    "default_result_feedback",
+    "maybe_tempo_span_recorder",
     "poll_model_queue_stats",
 ]

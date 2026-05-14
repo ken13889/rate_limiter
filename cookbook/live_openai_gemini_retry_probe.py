@@ -28,18 +28,16 @@ from essential_rate_limiter import (  # noqa: E402
     CompletionFeedback,
     DistributedRateLimiter,
     ModelLimits,
-    RateLimitBackoffSettings,
-    RedisLimiterSettings,
-)
-from essential_rate_limiter_retry import (  # noqa: E402
     RateLimitedRequest,
     RateLimitedRetryExecutor,
+    RateLimitBackoffSettings,
+    RedisLimiterSettings,
     RetryDecision,
     RetryPolicy,
     default_exception_classifier,
     default_result_feedback,
 )
-import essential_rate_limiter_retry.executor as retry_executor_module  # noqa: E402
+import essential_rate_limiter.retry as retry_executor_module  # noqa: E402
 
 try:
     from google import genai  # type: ignore[import-not-found]

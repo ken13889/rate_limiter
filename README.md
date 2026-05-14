@@ -92,7 +92,7 @@ result = await limiter.run(
 
 ## Retry Wrapper
 
-The repository also ships `essential_rate_limiter_retry`, a small retry library that wraps the limiter with bounded retries, sanitized user-visible errors, and optional observability hooks.
+The main package also ships a retry wrapper that adds bounded retries, sanitized user-visible errors, and optional observability hooks.
 
 Use it when you want provider calls to:
 
@@ -102,8 +102,13 @@ Use it when you want provider calls to:
 - emit Prometheus metrics, Loki-friendly JSON logs, and Tempo spans when configured
 
 ```python
-from essential_rate_limiter import DistributedRateLimiter, ModelLimits
-from essential_rate_limiter_retry import RateLimitedRequest, RateLimitedRetryExecutor, RetryPolicy
+from essential_rate_limiter import (
+    DistributedRateLimiter,
+    ModelLimits,
+    RateLimitedRequest,
+    RateLimitedRetryExecutor,
+    RetryPolicy,
+)
 
 limiter = DistributedRateLimiter.redis_from_url("redis://localhost:6379/0")
 executor = RateLimitedRetryExecutor(
@@ -128,14 +133,14 @@ result = await executor.execute(
 
 Retry semantics:
 
-- limiter pressure such as `ModelBusyError` and acquire timeouts are retried at the front of the queue, and busy rejections now stamp a short shared Redis cooldown so repeated callers do not keep thrashing admission
+- limiter pressure such as `ModelBusyError` and acquire timeouts are retried at the front of the queue, but caller-local busy-threshold rejections do not mutate shared Redis pacing for other callers
 - provider `429` errors are requeued in normal queue order by default and rely on the shared Redis cooldown to hold admission across workers; repeated `429` completions inside one active cooldown window do not ratchet the shared penalty again
+- permanent quota failures such as OpenAI `insufficient_quota` are classified as non-retryable provider errors instead of being retried like transient rate limits
 - other retryable failures use the standard queue order and the normal local exponential backoff
 - once the retry budget is exhausted, the wrapper raises a sanitized `RetryExhaustedError`
 - streaming retries only happen before the first chunk is emitted
 
 Provider-rate-limit backoff is configurable through `RedisLimiterSettings.rate_limit_backoff`.
-The same backoff settings also govern the shared cooldown applied after `ModelBusyError` rejections at the limiter boundary.
 When `RetryPolicy(rate_limit_local_delay_seconds=0)` is left at its default, the retry wrapper now falls back to the normal exponential local delay for `429` retries instead of bypassing local delay entirely. If you need a specific local floor for a particular integration, use `RetryPolicy(rate_limit_local_delay_seconds=..., rate_limit_retry_to_front=...)`.
 
 Observability surface:
@@ -147,8 +152,7 @@ Observability surface:
 Streaming example:
 
 ```python
-from essential_rate_limiter import ModelLimits
-from essential_rate_limiter_retry import RateLimitedRequest, RateLimitedRetryExecutor
+from essential_rate_limiter import ModelLimits, RateLimitedRequest, RateLimitedRetryExecutor
 
 executor = RateLimitedRetryExecutor(limiter)
 request = RateLimitedRequest(
@@ -348,7 +352,7 @@ The retry package exports:
 - The package name is `essential-rate-limiter`, but the import name is `essential_rate_limiter`.
 - Redis is the distributed coordination backend.
 - The default busy threshold is 30 minutes, configurable through `RedisLimiterSettings`.
-- The retry wrapper lives in the separate import package `essential_rate_limiter_retry`.
+- The retry wrapper is part of the main `essential_rate_limiter` import surface.
 
 ## Cookbook
 

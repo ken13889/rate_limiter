@@ -11,21 +11,21 @@ import random
 import re
 import socket
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Generic, Protocol, TypeVar, cast
 
-from essential_rate_limiter import CompletionFeedback, CompletionStatus, ErrorClassification, ModelLimits
-from essential_rate_limiter.errors import (
+from .config import ModelLimits
+from .errors import (
     AcquireTimeoutError,
     ConfigurationMismatchError,
     CoordinationStateLostError,
     ModelBusyError,
     RateLimiterError,
 )
-
-from .errors import RetryExhaustedError, StreamInterruptedError, UserVisibleError
-from .observability import NoOpRetryMetrics, NoOpSpanRecorder, RetryMetrics, SpanRecorder
+from .retry_errors import RetryExhaustedError, StreamInterruptedError, UserVisibleError
+from .retry_observability import NoOpRetryMetrics, NoOpSpanRecorder, RetryMetrics, SpanRecorder
+from .types import CompletionFeedback, CompletionStatus, ErrorClassification
 
 ResultT = TypeVar("ResultT")
 ChunkT = TypeVar("ChunkT")
@@ -232,6 +232,10 @@ _RETRY_DELAY_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _RETRY_DELAY_KEYS = {"retrydelay", "retry_after", "retryafter", "retry-after"}
+_PERMANENT_QUOTA_ERROR_CODES = {
+    "billing_hard_limit_reached",
+    "insufficient_quota",
+}
 _RESET_HEADER_NAMES = {
     "x-ratelimit-reset",
     "ratelimit-reset",
@@ -402,6 +406,60 @@ def _safe_response_json(response: Any) -> Any:
         return None
 
 
+def _normalized_error_identifier(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower().replace("-", "_").replace(" ", "_")
+    if not normalized:
+        return None
+    return normalized
+
+
+def _payload_error_identifiers(payload: Any) -> list[str]:
+    identifiers: list[str] = []
+
+    def visit(value: Any) -> None:
+        if isinstance(value, dict):
+            for nested_key, nested_value in value.items():
+                normalized_key = str(nested_key).lower().replace("-", "_")
+                if normalized_key in {"code", "type"}:
+                    identifier = _normalized_error_identifier(nested_value)
+                    if identifier is not None:
+                        identifiers.append(identifier)
+                visit(nested_value)
+            return
+        if isinstance(value, list):
+            for item in value:
+                visit(item)
+
+    visit(payload)
+    return identifiers
+
+
+def _error_identifiers(exc: BaseException) -> list[str]:
+    response = getattr(exc, "response", None)
+    identifiers: list[str] = []
+
+    for candidate in (getattr(exc, "code", None), getattr(exc, "type", None)):
+        identifier = _normalized_error_identifier(candidate)
+        if identifier is not None:
+            identifiers.append(identifier)
+
+    for payload in (
+        _safe_response_json(response),
+        getattr(exc, "body", None),
+        getattr(exc, "response_body", None),
+        getattr(exc, "error", None),
+    ):
+        identifiers.extend(_payload_error_identifiers(payload))
+
+    return identifiers
+
+
+def _is_quota_exhausted_error(exc: BaseException) -> bool:
+    return any(identifier in _PERMANENT_QUOTA_ERROR_CODES for identifier in _error_identifiers(exc))
+
+
 def _extract_retry_after_from_payload(payload: Any) -> float | None:
     candidates: list[float] = []
 
@@ -455,36 +513,6 @@ def _extract_rate_limit_retry_after_seconds(exc: BaseException) -> float | None:
     )
 
 
-def _extract_openai_success_wait_seconds(result: Any) -> float | None:
-    header_sources: list[Any] = []
-    result_headers = getattr(result, "headers", None)
-    if result_headers is not None:
-        header_sources.append(result_headers)
-    response = getattr(result, "response", None)
-    if response is not None:
-        response_headers = getattr(response, "headers", None)
-        if response_headers is not None:
-            header_sources.append(response_headers)
-    if isinstance(result, Mapping):
-        for key in ("response_headers", "headers"):
-            candidate = result.get(key)
-            if candidate is not None:
-                header_sources.append(candidate)
-
-    candidates: list[float] = []
-    for headers in header_sources:
-        normalized_headers = _normalized_headers(headers)
-        if normalized_headers is None:
-            continue
-        for name in ("x-ratelimit-reset-requests", "x-ratelimit-reset-tokens"):
-            seconds = _parse_reset_after_seconds(normalized_headers.get(name))
-            if seconds is not None:
-                candidates.append(seconds)
-    if not candidates:
-        return None
-    return max(candidates)
-
-
 def default_exception_feedback(
     exc: BaseException,
     context: AttemptContext,
@@ -492,6 +520,19 @@ def default_exception_feedback(
     decision: RetryDecision,
 ) -> CompletionFeedback:
     del context
+    return _feedback_for_decision(
+        exc,
+        elapsed_seconds=elapsed_seconds,
+        decision=decision,
+    )
+
+
+def _feedback_for_decision(
+    exc: BaseException,
+    *,
+    elapsed_seconds: float,
+    decision: RetryDecision,
+) -> CompletionFeedback:
     retry_after_seconds = None
     if decision.completion_status == CompletionStatus.RATE_LIMITED:
         retry_after_seconds = _extract_rate_limit_retry_after_seconds(exc)
@@ -516,6 +557,22 @@ def default_result_feedback(
 
 def default_exception_classifier(exc: BaseException, context: AttemptContext) -> RetryDecision:
     del context
+    return _classify_exception(exc)
+
+
+def _feedback_for_exception(
+    exc: BaseException,
+    *,
+    elapsed_seconds: float = 0.0,
+) -> CompletionFeedback:
+    return _feedback_for_decision(
+        exc,
+        elapsed_seconds=elapsed_seconds,
+        decision=_classify_exception(exc),
+    )
+
+
+def _classify_exception(exc: BaseException) -> RetryDecision:
     if isinstance(exc, asyncio.CancelledError):
         raise exc
     if isinstance(exc, ModelBusyError):
@@ -540,6 +597,13 @@ def default_exception_classifier(exc: BaseException, context: AttemptContext) ->
             user_code="service_unavailable",
             user_message="The request could not be processed right now. Please try again later.",
             error_classification=ErrorClassification.INTERNAL,
+        )
+    if _is_quota_exhausted_error(exc):
+        return RetryDecision(
+            retryable=False,
+            user_code="quota_exhausted",
+            user_message="The provider quota is exhausted and cannot serve this request right now.",
+            error_classification=ErrorClassification.PROVIDER_PERMANENT,
         )
     if _is_rate_limit_error(exc):
         return RetryDecision(
@@ -652,7 +716,7 @@ class RateLimitedRetryExecutor:
     ) -> None:
         self._limiter = limiter
         self._retry_policy = retry_policy or RetryPolicy()
-        self._logger = logger or logging.getLogger("essential_rate_limiter_retry")
+        self._logger = logger or logging.getLogger("essential_rate_limiter.retry")
         self._metrics = metrics or NoOpRetryMetrics()
         self._span_recorder = span_recorder or NoOpSpanRecorder()
         self._rng = rng or random.Random()
@@ -708,8 +772,16 @@ class RateLimitedRetryExecutor:
             return 0.0
         return request.busy_threshold_seconds
 
-    def _counts_toward_retry_budget(self, *, reason: str, lease_acquired: bool) -> bool:
-        return lease_acquired or reason != "model_busy"
+    def _counts_toward_retry_budget(
+        self,
+        *,
+        reason: str,
+        lease_acquired: bool,
+        busy_threshold_seconds: float | None,
+    ) -> bool:
+        if lease_acquired or reason != "model_busy":
+            return True
+        return busy_threshold_seconds is None
 
     async def _release_lease_after_stream_abandonment(self, lease: LeaseLike) -> None:
         cleanup_release = getattr(lease, "cleanup_release", None)
@@ -765,11 +837,11 @@ class RateLimitedRetryExecutor:
     async def execute(
         self,
         client: ClientT,
-        operation: AsyncOperation[ClientT, ResultT],
+        operation: Callable[[ClientT, AttemptContext], ResultT | Awaitable[ResultT]],
         *,
         request: RateLimitedRequest,
         classify_exception: ExceptionClassifier | None = None,
-        result_feedback: ResultFeedbackFactory[ResultT] = default_result_feedback,
+        result_feedback: ResultFeedbackFactory = default_result_feedback,
         exception_feedback: ExceptionFeedbackFactory = default_exception_feedback,
     ) -> ResultT:
         base_job_id = request.job_id or uuid.uuid4().hex
@@ -886,6 +958,8 @@ class RateLimitedRetryExecutor:
                                 safe_message=str(exc),
                             )
                             if exc.retryable and attempt_number >= self._retry_policy.max_attempts:
+                                if exc.code == "model_busy":
+                                    raise exc
                                 raise RetryExhaustedError(
                                     code=exc.code,
                                     message=(
@@ -992,11 +1066,11 @@ class RateLimitedRetryExecutor:
     async def execute_stream(
         self,
         client: ClientT,
-        operation: AsyncStreamOperation[ClientT, ChunkT],
+        operation: Callable[[ClientT, AttemptContext], AsyncIterator[ChunkT] | Awaitable[AsyncIterator[ChunkT]]],
         *,
         request: RateLimitedRequest,
         classify_exception: ExceptionClassifier | None = None,
-        result_feedback: StreamResultFeedbackFactory[ChunkT] | None = default_result_feedback,
+        result_feedback: StreamResultFeedbackFactory | None = default_result_feedback,
         exception_feedback: ExceptionFeedbackFactory = default_exception_feedback,
     ) -> AsyncIterator[ChunkT]:
         classifier = classify_exception or default_exception_classifier
@@ -1188,6 +1262,7 @@ class RateLimitedRetryExecutor:
                             counts_toward_retry_budget = self._counts_toward_retry_budget(
                                 reason=decision.user_code,
                                 lease_acquired=lease is not None,
+                                busy_threshold_seconds=request.busy_threshold_seconds,
                             )
                             setattr(
                                 user_error,
@@ -1215,6 +1290,8 @@ class RateLimitedRetryExecutor:
                                     streaming=True,
                                 )
                                 if decision.retryable and attempt_number >= self._retry_policy.max_attempts:
+                                    if decision.user_code == "model_busy":
+                                        raise user_error from None
                                     raise RetryExhaustedError(
                                         code=decision.user_code,
                                         message=(
@@ -1361,7 +1438,7 @@ class RateLimitedRetryExecutor:
     async def _execute_attempt(
         self,
         client: ClientT,
-        operation: AsyncOperation[ClientT, ResultT],
+        operation: Callable[[ClientT, AttemptContext], ResultT | Awaitable[ResultT]],
         *,
         request: RateLimitedRequest,
         base_job_id: str,
@@ -1371,7 +1448,7 @@ class RateLimitedRetryExecutor:
         busy_threshold_seconds: float | None,
         acquire_timeout_seconds: float | None,
         classifier: ExceptionClassifier,
-        result_feedback: ResultFeedbackFactory[ResultT],
+        result_feedback: ResultFeedbackFactory,
         exception_feedback: ExceptionFeedbackFactory,
     ) -> SuccessfulAttempt[ResultT]:
         limiter_job_id = f"{base_job_id}-attempt-{limiter_attempt_number}"
@@ -1416,7 +1493,9 @@ class RateLimitedRetryExecutor:
                         operation=operation_name,
                     )
                     operation_result = operation(client, context)
-                    result = await operation_result if inspect.isawaitable(operation_result) else operation_result
+                    result = (
+                        await operation_result if inspect.isawaitable(operation_result) else operation_result
+                    )
             except BaseException as exc:
                 if isinstance(exc, asyncio.CancelledError):
                     raise
@@ -1495,6 +1574,7 @@ class RateLimitedRetryExecutor:
                     self._counts_toward_retry_budget(
                         reason=decision.user_code,
                         lease_acquired=lease is not None,
+                        busy_threshold_seconds=request.busy_threshold_seconds,
                     ),
                 )
                 raise user_error from None

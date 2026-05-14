@@ -20,11 +20,13 @@ from essential_rate_limiter import (
     JobResolutionError,
     ModelBusyError,
     ModelLimits,
+    RateLimitedRequest,
+    RateLimitedRetryExecutor,
     RateLimitBackoffSettings,
+    RetryPolicy,
     RedisLimiterSettings,
 )
 from essential_rate_limiter.redis_backend import RedisBackend
-from essential_rate_limiter_retry import RateLimitedRequest, RateLimitedRetryExecutor, RetryPolicy
 
 
 async def _redis_now_ms(redis_client: object) -> int:
@@ -322,7 +324,7 @@ async def test_busy_error_is_raised_when_eta_exceeds_threshold(
 
 
 @pytest.mark.asyncio
-async def test_busy_rejection_applies_shared_backoff_and_guards_active_window(
+async def test_busy_rejection_does_not_apply_shared_backoff_or_request_clock(
     redis_client: object,
 ) -> None:
     namespace = f"erl-busy-backoff-{uuid.uuid4().hex}"
@@ -342,6 +344,8 @@ async def test_busy_rejection_applies_shared_backoff_and_guards_active_window(
         )
 
         try:
+            before_request_next_free_ms = int(await redis_client.hget(state_key, "request_next_free_ms"))
+
             with pytest.raises(ModelBusyError):
                 await limiter.acquire(
                     model=model,
@@ -351,9 +355,9 @@ async def test_busy_rejection_applies_shared_backoff_and_guards_active_window(
                     job_id="busy-backoff-1",
                 )
 
-            first_penalty_ms = int(await redis_client.hget(state_key, "busy_backoff_last_penalty_ms"))
-            first_until_ms = int(await redis_client.hget(state_key, "busy_backoff_until_ms"))
-            first_level = float(await redis_client.hget(state_key, "busy_backoff_level"))
+            first_penalty_ms = await redis_client.hget(state_key, "busy_backoff_last_penalty_ms")
+            first_until_ms = await redis_client.hget(state_key, "busy_backoff_until_ms")
+            first_level = await redis_client.hget(state_key, "busy_backoff_level")
             request_next_free_ms = int(await redis_client.hget(state_key, "request_next_free_ms"))
 
             with pytest.raises(ModelBusyError):
@@ -365,16 +369,17 @@ async def test_busy_rejection_applies_shared_backoff_and_guards_active_window(
                     job_id="busy-backoff-2",
                 )
 
-            second_penalty_ms = int(await redis_client.hget(state_key, "busy_backoff_last_penalty_ms"))
-            second_until_ms = int(await redis_client.hget(state_key, "busy_backoff_until_ms"))
-            second_level = float(await redis_client.hget(state_key, "busy_backoff_level"))
+            second_penalty_ms = await redis_client.hget(state_key, "busy_backoff_last_penalty_ms")
+            second_until_ms = await redis_client.hget(state_key, "busy_backoff_until_ms")
+            second_level = await redis_client.hget(state_key, "busy_backoff_level")
 
-            assert first_penalty_ms == 50
-            assert request_next_free_ms >= first_until_ms
-            assert first_level == pytest.approx(1.0)
-            assert second_penalty_ms == first_penalty_ms
-            assert second_until_ms == first_until_ms
-            assert second_level == pytest.approx(first_level)
+            assert first_penalty_ms is None
+            assert first_until_ms is None
+            assert first_level is None
+            assert request_next_free_ms == before_request_next_free_ms
+            assert second_penalty_ms is None
+            assert second_until_ms is None
+            assert second_level is None
         finally:
             await seed.release()
     finally:
@@ -2484,7 +2489,7 @@ async def test_busy_rejection_backoff_waits_for_increase_interval_before_growing
                     job_id="busy-backoff-interval-1",
                 )
 
-            first_penalty_ms = int(await redis_client.hget(state_key, "busy_backoff_last_penalty_ms"))
+            first_penalty_ms = await redis_client.hget(state_key, "busy_backoff_last_penalty_ms")
 
             await asyncio.sleep(0.06)
 
@@ -2497,8 +2502,8 @@ async def test_busy_rejection_backoff_waits_for_increase_interval_before_growing
                     job_id="busy-backoff-interval-2",
                 )
 
-            second_penalty_ms = int(await redis_client.hget(state_key, "busy_backoff_last_penalty_ms"))
-            second_level = float(await redis_client.hget(state_key, "busy_backoff_level"))
+            second_penalty_ms = await redis_client.hget(state_key, "busy_backoff_last_penalty_ms")
+            second_level = await redis_client.hget(state_key, "busy_backoff_level")
 
             await asyncio.sleep(0.2)
 
@@ -2511,14 +2516,14 @@ async def test_busy_rejection_backoff_waits_for_increase_interval_before_growing
                     job_id="busy-backoff-interval-3",
                 )
 
-            third_penalty_ms = int(await redis_client.hget(state_key, "busy_backoff_last_penalty_ms"))
-            third_level = float(await redis_client.hget(state_key, "busy_backoff_level"))
+            third_penalty_ms = await redis_client.hget(state_key, "busy_backoff_last_penalty_ms")
+            third_level = await redis_client.hget(state_key, "busy_backoff_level")
 
-            assert first_penalty_ms == 50
-            assert second_penalty_ms == first_penalty_ms
-            assert second_level == pytest.approx(1.0)
-            assert third_penalty_ms > second_penalty_ms
-            assert third_level > second_level
+            assert first_penalty_ms is None
+            assert second_penalty_ms is None
+            assert second_level is None
+            assert third_penalty_ms is None
+            assert third_level is None
         finally:
             await seed.release()
     finally:
@@ -2956,6 +2961,46 @@ async def test_adaptive_caller_error_feedback_does_not_reduce_rpm(
     )
     assert snapshot.adaptive_last_transition_reason == "init"
     assert snapshot.adaptive_window_successes == 0
+    assert snapshot.adaptive_window_constrained_successes == 0
+
+
+@pytest.mark.asyncio
+async def test_adaptive_caller_error_feedback_preserves_clean_success_window(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+) -> None:
+    limiter_one, _, _, redis_client = redis_limiters
+    limits = ModelLimits()
+    model = "gpt-5-adaptive-caller-window"
+    state_key = limiter_one._backend._keys(model)[0]
+
+    first_lease = await limiter_one.acquire(
+        model=model,
+        limits=limits,
+        estimated_tokens=10,
+        job_id="adaptive-caller-window-1",
+    )
+    await first_lease.complete(CompletionFeedback(elapsed_seconds=0.25))
+
+    second_lease = await limiter_one.acquire(
+        model=model,
+        limits=limits,
+        estimated_tokens=10,
+        job_id="adaptive-caller-window-2",
+    )
+    await second_lease.complete(
+        CompletionFeedback(
+            status=CompletionStatus.ERROR,
+            elapsed_seconds=0.5,
+            error_classification=ErrorClassification.CALLER,
+        )
+    )
+
+    assert int(await redis_client.hget(state_key, "adaptive_window_successes")) == 1
+    assert int(await redis_client.hget(state_key, "adaptive_window_constrained_successes")) == 0
+
+    snapshot = await limiter_one.snapshot(model=model)
+
+    assert snapshot.adaptive_window_successes == 1
     assert snapshot.adaptive_window_constrained_successes == 0
 
 
