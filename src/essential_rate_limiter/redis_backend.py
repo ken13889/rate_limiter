@@ -277,28 +277,54 @@ local function queue_key_for_priority(flag)
     return standard_key
 end
 
+local function job_key_for(candidate_job_id)
+    return job_prefix .. model .. ":" .. candidate_job_id
+end
+
+local function job_index_key_for(candidate_job_id)
+    return job_prefix .. "index:" .. candidate_job_id
+end
+
+local function retain_job_index(candidate_job_id, ttl_ms)
+    local index_key = job_index_key_for(candidate_job_id)
+    redis.call("SADD", index_key, model)
+    redis.call("PEXPIRE", index_key, ttl_ms)
+end
+
+local function drop_job_index(candidate_job_id)
+    local index_key = job_index_key_for(candidate_job_id)
+    redis.call("SREM", index_key, model)
+    if redis.call("SCARD", index_key) == 0 then
+        redis.call("DEL", index_key)
+        return
+    end
+    redis.call("PEXPIRE", index_key, effective_idle_ttl_ms)
+end
+
 local function remove_from_queued(candidate_job_id)
-    local candidate_job_key = job_prefix .. candidate_job_id
+    local candidate_job_key = job_key_for(candidate_job_id)
     redis.call("ZREM", priority_key, candidate_job_id)
     redis.call("ZREM", standard_key, candidate_job_id)
     redis.call("ZREM", queued_lease_key, candidate_job_id)
     local state = redis.call("HGET", candidate_job_key, "state")
     if state ~= "running" then
         redis.call("DEL", candidate_job_key)
+        drop_job_index(candidate_job_id)
     end
 end
 
 local function remove_from_running(candidate_job_id)
-    local candidate_job_key = job_prefix .. candidate_job_id
+    local candidate_job_key = job_key_for(candidate_job_id)
     redis.call("ZREM", running_key, candidate_job_id)
     local state = redis.call("HGET", candidate_job_key, "state")
     if state ~= "queued" then
         redis.call("DEL", candidate_job_key)
+        drop_job_index(candidate_job_id)
     end
 end
 
 local function queued_job_is_live(candidate_job_id)
-    local candidate_job_key = job_prefix .. candidate_job_id
+    local candidate_job_key = job_key_for(candidate_job_id)
     local state = redis.call("HGET", candidate_job_key, "state")
     if state ~= "queued" then
         return false
@@ -515,7 +541,7 @@ local function next_queue_seq()
 end
 
 local function ensure_queued()
-    local job_key = job_prefix .. job_id
+    local job_key = job_key_for(job_id)
     local state = redis.call("HGET", job_key, "state")
     if not state then
         local seq = next_queue_seq()
@@ -532,6 +558,7 @@ local function ensure_queued()
         redis.call("ZADD", queue_key_for_priority(priority_flag), seq, job_id)
         redis.call("ZADD", queued_lease_key, now_ms + queued_lease_ms, job_id)
         redis.call("PEXPIRE", job_key, queued_lease_ms + 1000)
+        retain_job_index(job_id, queued_lease_ms + 1000)
         return seq
     end
 
@@ -550,6 +577,7 @@ local function ensure_queued()
     redis.call("ZADD", queue_key_for_priority(priority_flag), seq, job_id)
     redis.call("ZADD", queued_lease_key, now_ms + queued_lease_ms, job_id)
     redis.call("PEXPIRE", job_key, queued_lease_ms + 1000)
+    retain_job_index(job_id, queued_lease_ms + 1000)
     return seq
 end
 
@@ -608,7 +636,7 @@ local function simulate_eta(ahead_ids, initial_day_bucket, initial_day_count, in
     local day_reset_at_ms = initial_day_reset_at_ms
 
     for _, ahead_job_id in ipairs(ahead_ids) do
-        local ahead_job_key = job_prefix .. ahead_job_id
+        local ahead_job_key = job_key_for(ahead_job_id)
         if not queued_job_is_live(ahead_job_id) then
             remove_from_queued(ahead_job_id)
         else
@@ -692,11 +720,12 @@ end
 local caller_eta_ms = simulate_eta(ahead_ids or {}, day_bucket, day_count, day_reset_at_ms)
 
 if busy_threshold_ms > 0 and caller_eta_ms > busy_threshold_ms then
-    local job_key = job_prefix .. job_id
+    local job_key = job_key_for(job_id)
     redis.call("ZREM", priority_key, job_id)
     redis.call("ZREM", standard_key, job_id)
     redis.call("ZREM", queued_lease_key, job_id)
     redis.call("DEL", job_key)
+    drop_job_index(job_id)
     refresh_ttls()
     return { "busy", caller_eta_ms, position or "", priority_depth, standard_depth }
 end
@@ -712,7 +741,7 @@ if effective_head ~= job_id or caller_eta_ms > 0 then
     return { "wait", sleep_ms, caller_eta_ms, position or "", priority_depth, standard_depth }
 end
 
-local job_key = job_prefix .. job_id
+local job_key = job_key_for(job_id)
 local request_at = math.max(now_ms, tonumber(redis.call("HGET", state_key, "request_next_free_ms")) or 0)
 local token_at = math.max(now_ms, tonumber(redis.call("HGET", state_key, "token_next_free_ms")) or 0)
 local start_ms = math.max(request_at, token_at, now_ms)
@@ -909,8 +938,12 @@ local function apply_day_limit(start_ms, day_bucket, day_count, day_reset_at_ms)
     return start_ms, day_bucket, day_count, day_reset_at_ms, day_next_free_ms
 end
 
+local function job_key_for(candidate_job_id)
+    return job_prefix .. model .. ":" .. candidate_job_id
+end
+
 local function queued_job_is_live(job_id)
-    local job_key = job_prefix .. job_id
+    local job_key = job_key_for(job_id)
     local state = redis.call("HGET", job_key, "state")
     if state ~= "queued" then
         return false
@@ -923,7 +956,7 @@ local function queued_job_is_live(job_id)
 end
 
 local function running_job_is_live(job_id)
-    local job_key = job_prefix .. job_id
+    local job_key = job_key_for(job_id)
     local state = redis.call("HGET", job_key, "state")
     if state ~= "running" then
         return false
@@ -962,7 +995,7 @@ local function has_live_running_jobs()
     for _, member in ipairs(members) do
         local lease_deadline = tonumber(redis.call("ZSCORE", running_key, member))
         if lease_deadline and lease_deadline > now_ms then
-            local state = redis.call("HGET", job_prefix .. member, "state")
+            local state = redis.call("HGET", job_key_for(member), "state")
             if state == "running" or not state then
                 return true
             end
@@ -979,7 +1012,7 @@ local function has_active_entries_without_state(live_priority, live_standard)
     for _, member in ipairs(members) do
         local lease_deadline = tonumber(redis.call("ZSCORE", running_key, member))
         if lease_deadline and lease_deadline > now_ms then
-            local state = redis.call("HGET", job_prefix .. member, "state")
+            local state = redis.call("HGET", job_key_for(member), "state")
             if state == "running" or not state then
                 return true
             end
@@ -1011,7 +1044,7 @@ local function simulate_eta(ahead_ids, ignore_state_clocks, initial_day_bucket, 
     local day_reset_at_ms = initial_day_reset_at_ms
 
     for _, ahead_job_id in ipairs(ahead_ids) do
-        local ahead_job_key = job_prefix .. ahead_job_id
+        local ahead_job_key = job_key_for(ahead_job_id)
         local ahead_tokens = tonumber(redis.call("HGET", ahead_job_key, "estimated_tokens")) or 0
         local start_ms = math.max(request_at, token_at, now_ms)
         start_ms, day_bucket, day_count, day_reset_at_ms = apply_day_limit(
@@ -1204,6 +1237,30 @@ local function refresh_ttls()
     redis.call("PEXPIRE", running_expected_key, effective_idle_ttl_ms)
 end
 
+local function job_key_for(candidate_job_id)
+    return job_prefix .. model .. ":" .. candidate_job_id
+end
+
+local function job_index_key_for(candidate_job_id)
+    return job_prefix .. "index:" .. candidate_job_id
+end
+
+local function retain_job_index(candidate_job_id, ttl_ms)
+    local index_key = job_index_key_for(candidate_job_id)
+    redis.call("SADD", index_key, model)
+    redis.call("PEXPIRE", index_key, ttl_ms)
+end
+
+local function drop_job_index(candidate_job_id)
+    local index_key = job_index_key_for(candidate_job_id)
+    redis.call("SREM", index_key, model)
+    if redis.call("SCARD", index_key) == 0 then
+        redis.call("DEL", index_key)
+        return
+    end
+    redis.call("PEXPIRE", index_key, effective_idle_ttl_ms)
+end
+
 local function queue_key_for_priority(flag)
     if flag == "1" then
         return priority_key
@@ -1212,28 +1269,30 @@ local function queue_key_for_priority(flag)
 end
 
 local function remove_from_queued(candidate_job_id)
-    local candidate_job_key = job_prefix .. candidate_job_id
+    local candidate_job_key = job_key_for(candidate_job_id)
     redis.call("ZREM", priority_key, candidate_job_id)
     redis.call("ZREM", standard_key, candidate_job_id)
     redis.call("ZREM", queued_lease_key, candidate_job_id)
     local state = redis.call("HGET", candidate_job_key, "state")
     if state ~= "running" then
         redis.call("DEL", candidate_job_key)
+        drop_job_index(candidate_job_id)
     end
 end
 
 local function remove_from_running(candidate_job_id)
-    local candidate_job_key = job_prefix .. candidate_job_id
+    local candidate_job_key = job_key_for(candidate_job_id)
     redis.call("ZREM", running_key, candidate_job_id)
     redis.call("ZREM", running_expected_key, candidate_job_id)
     local state = redis.call("HGET", candidate_job_key, "state")
     if state ~= "queued" then
         redis.call("DEL", candidate_job_key)
+        drop_job_index(candidate_job_id)
     end
 end
 
 local function queued_job_is_live(candidate_job_id)
-    local candidate_job_key = job_prefix .. candidate_job_id
+    local candidate_job_key = job_key_for(candidate_job_id)
     local state = redis.call("HGET", candidate_job_key, "state")
     if state ~= "queued" then
         return false
@@ -1246,7 +1305,7 @@ local function queued_job_is_live(candidate_job_id)
 end
 
 local function running_job_is_live(candidate_job_id)
-    local candidate_job_key = job_prefix .. candidate_job_id
+    local candidate_job_key = job_key_for(candidate_job_id)
     local state = redis.call("HGET", candidate_job_key, "state")
     if state ~= "running" then
         return false
@@ -1442,7 +1501,7 @@ local function next_queue_seq()
 end
 
 local function ensure_queued()
-    local job_key = job_prefix .. job_id
+    local job_key = job_key_for(job_id)
     local state = redis.call("HGET", job_key, "state")
     if not state then
         local seq = next_queue_seq()
@@ -1459,6 +1518,7 @@ local function ensure_queued()
         redis.call("ZADD", queue_key_for_priority(priority_flag), seq, job_id)
         redis.call("ZADD", queued_lease_key, now_ms + queued_lease_ms, job_id)
         redis.call("PEXPIRE", job_key, queued_lease_ms + 1000)
+        retain_job_index(job_id, queued_lease_ms + 1000)
         return seq
     end
 
@@ -1477,6 +1537,7 @@ local function ensure_queued()
     redis.call("ZADD", queue_key_for_priority(priority_flag), seq, job_id)
     redis.call("ZADD", queued_lease_key, now_ms + queued_lease_ms, job_id)
     redis.call("PEXPIRE", job_key, queued_lease_ms + 1000)
+    retain_job_index(job_id, queued_lease_ms + 1000)
     return seq
 end
 
@@ -1706,7 +1767,7 @@ local function slot_limit()
 end
 
 local function predicted_running_release(job_id_to_check)
-    local job_key = job_prefix .. job_id_to_check
+    local job_key = job_key_for(job_id_to_check)
     local expected_duration_ms = tonumber(redis.call("HGET", job_key, "expected_duration_ms"))
     if not expected_duration_ms or expected_duration_ms <= 0 then
         expected_duration_ms = expected_service_ms(tonumber(redis.call("HGET", job_key, "estimated_tokens")) or 0)
@@ -1794,7 +1855,7 @@ local function simulate_eta(ahead_ids)
             remove_from_queued(ahead_job_id)
         else
             local slot_index, slot_ready_at = next_slot_index(slot_times)
-            local ahead_tokens = tonumber(redis.call("HGET", job_prefix .. ahead_job_id, "estimated_tokens")) or 0
+            local ahead_tokens = tonumber(redis.call("HGET", job_key_for(ahead_job_id), "estimated_tokens")) or 0
             local start_ms = math.max(now_ms, request_at, slot_ready_at)
             request_at = start_ms + request_interval
             slot_times[slot_index] = start_ms + expected_service_ms(ahead_tokens)
@@ -1844,11 +1905,12 @@ end
 local caller_eta_ms, request_at, slot_index, slot_ready_at, caller_service_ms = simulate_eta(ahead_ids or {})
 
 if busy_threshold_ms > 0 and caller_eta_ms > busy_threshold_ms then
-    local job_key = job_prefix .. job_id
+    local job_key = job_key_for(job_id)
     redis.call("ZREM", priority_key, job_id)
     redis.call("ZREM", standard_key, job_id)
     redis.call("ZREM", queued_lease_key, job_id)
     redis.call("DEL", job_key)
+    drop_job_index(job_id)
     refresh_ttls()
     return { "busy", caller_eta_ms, position or "", priority_depth, standard_depth }
 end
@@ -1864,11 +1926,12 @@ if effective_head ~= job_id or caller_eta_ms > 0 then
     return { "wait", sleep_ms, caller_eta_ms, position or "", priority_depth, standard_depth }
 end
 
-local job_key = job_prefix .. job_id
+local job_key = job_key_for(job_id)
 local start_ms = math.max(now_ms, request_at, slot_ready_at)
 redis.call("HSET", state_key, "request_next_free_ms", start_ms + request_interval_ms())
 
 redis.call("ZREM", priority_key, job_id)
+retain_job_index(job_id, running_lease_ms + 1000)
 redis.call("ZREM", standard_key, job_id)
 redis.call("ZREM", queued_lease_key, job_id)
 redis.call("ZADD", running_key, now_ms + running_lease_ms, job_id)
@@ -1882,6 +1945,7 @@ redis.call(
     "expected_finish_ms", start_ms + caller_service_ms
 )
 redis.call("PEXPIRE", job_key, running_lease_ms + 1000)
+retain_job_index(job_id, running_lease_ms + 1000)
 refresh_ttls()
 
 local submitted_at_ms = tonumber(redis.call("HGET", job_key, "submitted_at_ms")) or now_ms
@@ -1933,8 +1997,12 @@ local min_upward_step_rpm = tonumber(ARGV[25])
 local time_parts = redis.call("TIME")
 local now_ms = (tonumber(time_parts[1]) * 1000) + math.floor(tonumber(time_parts[2]) / 1000)
 
+local function job_key_for(candidate_job_id)
+    return job_prefix .. model .. ":" .. candidate_job_id
+end
+
 local function queued_job_is_live(job_id)
-    local job_key = job_prefix .. job_id
+    local job_key = job_key_for(job_id)
     local state = redis.call("HGET", job_key, "state")
     if state ~= "queued" then
         return false
@@ -1947,7 +2015,7 @@ local function queued_job_is_live(job_id)
 end
 
 local function running_job_is_live(job_id)
-    local job_key = job_prefix .. job_id
+    local job_key = job_key_for(job_id)
     local state = redis.call("HGET", job_key, "state")
     if state ~= "running" then
         return false
@@ -2148,7 +2216,7 @@ local function slot_limit(ignore_state)
 end
 
 local function predicted_running_release(job_id_to_check, ignore_state)
-    local job_key = job_prefix .. job_id_to_check
+    local job_key = job_key_for(job_id_to_check)
     local expected_duration_ms = tonumber(redis.call("HGET", job_key, "expected_duration_ms"))
     if not expected_duration_ms or expected_duration_ms <= 0 then
         expected_duration_ms = expected_service_ms(tonumber(redis.call("HGET", job_key, "estimated_tokens")) or 0, ignore_state)
@@ -2276,7 +2344,7 @@ local request_interval = request_interval_ms(ignore_state)
 local slot_times = build_slot_times(ignore_state)
 for _, ahead_job_id in ipairs(ahead_ids) do
     local slot_index, slot_ready_at = next_slot_index(slot_times)
-    local ahead_tokens = tonumber(redis.call("HGET", job_prefix .. ahead_job_id, "estimated_tokens")) or 0
+    local ahead_tokens = tonumber(redis.call("HGET", job_key_for(ahead_job_id), "estimated_tokens")) or 0
     local start_ms = math.max(now_ms, request_at, slot_ready_at)
     request_at = start_ms + request_interval
     slot_times[slot_index] = start_ms + expected_service_ms(ahead_tokens, ignore_state)
@@ -2359,7 +2427,7 @@ local backoff_multiplier = tonumber(ARGV[28])
 local backoff_decay_step_ms = tonumber(ARGV[29])
 local backoff_min_increase_interval_ms = tonumber(ARGV[30])
 
-local job_key = job_prefix .. job_id
+local job_key = job_prefix .. expected_model .. ":" .. job_id
 local job_state = redis.call("HGET", job_key, "state")
 if not job_state then
     return { "missing" }
@@ -2368,6 +2436,14 @@ end
 local job_model = redis.call("HGET", job_key, "model")
 if job_model and job_model ~= expected_model then
     return { "model_mismatch" }
+end
+
+local function drop_job_index()
+    local index_key = job_prefix .. "index:" .. job_id
+    redis.call("SREM", index_key, expected_model)
+    if redis.call("SCARD", index_key) == 0 then
+        redis.call("DEL", index_key)
+    end
 end
 
 local function state_mode()
@@ -2923,6 +2999,7 @@ redis.call("ZREM", queued_lease_key, job_id)
 redis.call("ZREM", running_key, job_id)
 redis.call("ZREM", running_expected_key, job_id)
 redis.call("DEL", job_key)
+drop_job_index()
 return { "completed" }
 """
 
@@ -2936,8 +3013,9 @@ local running_expected_key = KEYS[5]
 
 local job_prefix = ARGV[1]
 local job_id = ARGV[2]
+local model = ARGV[3]
 
-local job_key = job_prefix .. job_id
+local job_key = job_prefix .. model .. ":" .. job_id
 local state = redis.call("HGET", job_key, "state")
 if not state then
     return { "missing" }
@@ -2949,6 +3027,11 @@ redis.call("ZREM", queued_lease_key, job_id)
 redis.call("ZREM", running_key, job_id)
 redis.call("ZREM", running_expected_key, job_id)
 redis.call("DEL", job_key)
+local index_key = job_prefix .. "index:" .. job_id
+redis.call("SREM", index_key, model)
+if redis.call("SCARD", index_key) == 0 then
+    redis.call("DEL", index_key)
+end
 return { "cancelled" }
 """
 
@@ -2964,7 +3047,7 @@ local job_prefix = ARGV[1]
 local job_id = ARGV[2]
 local expected_model = ARGV[3]
 
-local job_key = job_prefix .. job_id
+local job_key = job_prefix .. expected_model .. ":" .. job_id
 local state = redis.call("HGET", job_key, "state")
 if not state then
     return { "missing" }
@@ -2981,6 +3064,11 @@ redis.call("ZREM", queued_lease_key, job_id)
 redis.call("ZREM", running_key, job_id)
 redis.call("ZREM", running_expected_key, job_id)
 redis.call("DEL", job_key)
+local index_key = job_prefix .. "index:" .. job_id
+redis.call("SREM", index_key, expected_model)
+if redis.call("SCARD", index_key) == 0 then
+    redis.call("DEL", index_key)
+end
 return { "released" }
 """
 
@@ -3000,7 +3088,7 @@ local queued_lease_ms = tonumber(ARGV[4])
 local running_lease_ms = tonumber(ARGV[5])
 local idle_ttl_ms = tonumber(ARGV[6])
 
-local job_key = job_prefix .. job_id
+local job_key = job_prefix .. expected_model .. ":" .. job_id
 local state = redis.call("HGET", job_key, "state")
 if not state then
     return { "missing" }
@@ -3026,9 +3114,16 @@ local function refresh_model_ttls()
     redis.call("PEXPIRE", running_expected_key, idle_ttl_ms)
 end
 
+local function retain_job_index(ttl_ms)
+    local index_key = job_prefix .. "index:" .. job_id
+    redis.call("SADD", index_key, expected_model)
+    redis.call("PEXPIRE", index_key, ttl_ms)
+end
+
 if state == "queued" then
     redis.call("ZADD", queued_lease_key, now_ms + queued_lease_ms, job_id)
     redis.call("PEXPIRE", job_key, queued_lease_ms + 1000)
+    retain_job_index(queued_lease_ms + 1000)
     refresh_model_ttls()
     return { "renewed" }
 end
@@ -3051,6 +3146,7 @@ if state == "running" then
         redis.call("ZADD", running_expected_key, next_expected_finish_ms, job_id)
     end
     redis.call("PEXPIRE", job_key, running_lease_ms + 1000)
+    retain_job_index(running_lease_ms + 1000)
     refresh_model_ttls()
     return { "renewed" }
 end
@@ -3105,24 +3201,40 @@ local function refresh_ttl(key)
     end
 end
 
+local function job_key_for(candidate_job_id)
+    return job_prefix .. model .. ":" .. candidate_job_id
+end
+
+local function drop_job_index(candidate_job_id)
+    local index_key = job_prefix .. "index:" .. candidate_job_id
+    redis.call("SREM", index_key, model)
+    if redis.call("SCARD", index_key) == 0 then
+        redis.call("DEL", index_key)
+        return
+    end
+    redis.call("PEXPIRE", index_key, idle_ttl_ms)
+end
+
 local function remove_from_queued(candidate_job_id)
-    local candidate_job_key = job_prefix .. candidate_job_id
+    local candidate_job_key = job_key_for(candidate_job_id)
     redis.call("ZREM", priority_key, candidate_job_id)
     redis.call("ZREM", standard_key, candidate_job_id)
     redis.call("ZREM", queued_lease_key, candidate_job_id)
     local state = redis.call("HGET", candidate_job_key, "state")
     if state ~= "running" then
         redis.call("DEL", candidate_job_key)
+        drop_job_index(candidate_job_id)
     end
 end
 
 local function remove_from_running(candidate_job_id)
-    local candidate_job_key = job_prefix .. candidate_job_id
+    local candidate_job_key = job_key_for(candidate_job_id)
     redis.call("ZREM", running_key, candidate_job_id)
     redis.call("ZREM", running_expected_key, candidate_job_id)
     local state = redis.call("HGET", candidate_job_key, "state")
     if state ~= "queued" then
         redis.call("DEL", candidate_job_key)
+        drop_job_index(candidate_job_id)
     end
 end
 
@@ -3418,23 +3530,37 @@ local function advance_effective_rpm()
 end
 
 local function remove_from_queued(candidate_job_id)
-    local candidate_job_key = job_prefix .. candidate_job_id
+    local candidate_job_key = job_prefix .. model .. ":" .. candidate_job_id
     redis.call("ZREM", priority_key, candidate_job_id)
     redis.call("ZREM", standard_key, candidate_job_id)
     redis.call("ZREM", queued_lease_key, candidate_job_id)
     local state = redis.call("HGET", candidate_job_key, "state")
     if state ~= "running" then
         redis.call("DEL", candidate_job_key)
+        local index_key = job_prefix .. "index:" .. candidate_job_id
+        redis.call("SREM", index_key, model)
+        if redis.call("SCARD", index_key) == 0 then
+            redis.call("DEL", index_key)
+        else
+            redis.call("PEXPIRE", index_key, idle_ttl_ms)
+        end
     end
 end
 
 local function remove_from_running(candidate_job_id)
-    local candidate_job_key = job_prefix .. candidate_job_id
+    local candidate_job_key = job_prefix .. model .. ":" .. candidate_job_id
     redis.call("ZREM", running_key, candidate_job_id)
     redis.call("ZREM", running_expected_key, candidate_job_id)
     local state = redis.call("HGET", candidate_job_key, "state")
     if state ~= "queued" then
         redis.call("DEL", candidate_job_key)
+        local index_key = job_prefix .. "index:" .. candidate_job_id
+        redis.call("SREM", index_key, model)
+        if redis.call("SCARD", index_key) == 0 then
+            redis.call("DEL", index_key)
+        else
+            redis.call("PEXPIRE", index_key, idle_ttl_ms)
+        end
     end
 end
 
@@ -4955,7 +5081,7 @@ class RedisBackend:
                     running_key,
                     self._running_expected_key(model),
                 ],
-                args=[self._job_prefix, job_id],
+                args=[self._job_prefix, job_id, model],
                 client=self._client,
             )
         )
@@ -5020,9 +5146,14 @@ class RedisBackend:
         if model is not None:
             return model
         try:
-            return await self._find_model_for_job(job_id)
+            models = await self._find_models_for_job(job_id)
         except Exception as exc:
             raise JobResolutionError(job_id=job_id, operation=operation) from exc
+        if not models:
+            return None
+        if len(models) == 1:
+            return models[0]
+        raise JobResolutionError(job_id=job_id, operation=operation)
 
     async def _resolve_model_after_mismatch(
         self,
@@ -5032,21 +5163,26 @@ class RedisBackend:
         operation: str,
     ) -> str | None:
         try:
-            resolved_model = await self._find_model_for_job(job_id)
+            models = await self._find_models_for_job(job_id)
         except Exception as exc:
             raise JobResolutionError(
                 job_id=job_id,
                 operation=operation,
                 provided_model=provided_model,
             ) from exc
-        if resolved_model is None or resolved_model == provided_model:
+        resolved_models = tuple(
+            candidate_model
+            for candidate_model in models
+            if candidate_model != provided_model
+        )
+        if len(resolved_models) != 1:
             raise JobResolutionError(
                 job_id=job_id,
                 operation=operation,
                 provided_model=provided_model,
-                resolved_model=resolved_model,
+                resolved_model=resolved_models[0] if len(resolved_models) == 1 else None,
             )
-        return resolved_model
+        return resolved_models[0]
 
     async def cancel(self, *, model: str, job_id: str) -> bool:
         payload = await self._cancel_for_model(job_id=job_id, model=model)
@@ -5054,9 +5190,13 @@ class RedisBackend:
         if action == "cancelled":
             return True
         if action == "missing":
-            model_name = await self._find_model_for_job(job_id)
-            if model_name is None or model_name == model:
+            models = await self._find_models_for_job(job_id)
+            fallback_models = tuple(
+                candidate_model for candidate_model in models if candidate_model != model
+            )
+            if len(fallback_models) != 1:
                 return False
+            model_name = fallback_models[0]
             payload = await self._cancel_for_model(job_id=job_id, model=model_name)
             action = _decode_text(payload[0])
             if action == "cancelled":
@@ -5322,14 +5462,52 @@ class RedisBackend:
         if self._owns_client:
             await self._client.aclose()
 
+    def _job_key(self, *, model: str, job_id: str) -> str:
+        return f"{self._job_prefix}{model}:{job_id}"
+
+    def _job_index_key(self, job_id: str) -> str:
+        return f"{self._job_prefix}index:{job_id}"
+
+    async def _find_models_for_job(self, job_id: str) -> tuple[str, ...]:
+        index_key = self._job_index_key(job_id)
+        members = await cast(Any, self._client.smembers(index_key))
+        if not members:
+            return ()
+
+        active_models: list[str] = []
+        stale_models: list[str] = []
+        for member in members:
+            model = _decode_text(member)
+            exists = await cast(
+                Any,
+                self._client.exists(self._job_key(model=model, job_id=job_id)),
+            )
+            if exists:
+                active_models.append(model)
+            else:
+                stale_models.append(model)
+
+        if stale_models:
+            await cast(Any, self._client.srem(index_key, *stale_models))
+            if active_models:
+                await cast(
+                    Any,
+                    self._client.pexpire(
+                        index_key,
+                        await self._model_idle_ttl_ms(active_models[0]),
+                    ),
+                )
+            else:
+                await cast(Any, self._client.delete(index_key))
+
+        active_models.sort()
+        return tuple(active_models)
+
     async def _find_model_for_job(self, job_id: str) -> str | None:
-        model = await cast(
-            Any,
-            self._client.hget(f"{self._job_prefix}{job_id}", "model"),
-        )
-        if model is None:
-            return None
-        return _decode_text(model)
+        models = await self._find_models_for_job(job_id)
+        if len(models) == 1:
+            return models[0]
+        return None
 
     async def _model_idle_ttl_ms(self, model: str, *, default_ms: int | None = None) -> int:
         state_key, priority_key, standard_key, queued_lease_key, running_key = self._keys(model)

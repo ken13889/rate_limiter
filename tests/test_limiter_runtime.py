@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 import pytest
 
 from essential_rate_limiter import (
+    CleanupFailureError,
     CompletionFeedback,
     CompletionStatus,
     DistributedRateLimiter,
@@ -429,7 +430,7 @@ def _cleanup_warning_records(caplog: pytest.LogCaptureFixture) -> list[logging.L
 
 
 @pytest.mark.asyncio
-async def test_run_preserves_operation_error_when_release_fails(
+async def test_run_preserves_operation_error_and_aclose_surfaces_release_failure(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.WARNING, logger="essential_rate_limiter")
@@ -456,6 +457,9 @@ async def test_run_preserves_operation_error_when_release_fails(
             break
         await asyncio.sleep(0)
     assert len(records) == 1
+
+    with pytest.raises(CleanupFailureError, match="lease cleanup failed"):
+        await limiter.aclose()
 
 
 @pytest.mark.asyncio
@@ -509,6 +513,7 @@ async def test_aclose_waits_for_background_cleanup_tasks() -> None:
     assert lease.cleanup_calls == [
         CompletionFeedback(
             status=CompletionStatus.ERROR,
+            elapsed_seconds=0.0,
             error_classification=ErrorClassification.CALLER,
         )
     ]
@@ -537,6 +542,7 @@ async def test_aclose_preserves_provider_error_classification_for_background_cle
     assert lease.cleanup_calls == [
         CompletionFeedback(
             status=CompletionStatus.ERROR,
+            elapsed_seconds=0.0,
             error_classification=ErrorClassification.PROVIDER_TRANSIENT,
         )
     ]

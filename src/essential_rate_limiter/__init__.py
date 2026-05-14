@@ -8,6 +8,7 @@ from .config import (
 )
 from .errors import (
     AcquireTimeoutError,
+    CleanupFailureError,
     ConfigurationMismatchError,
     CoordinationStateLostError,
     DuplicateJobError,
@@ -63,6 +64,7 @@ __all__ = [
     "AcquireTimeoutError",
     "AdaptivePolicySettings",
     "AttemptContext",
+    "CleanupFailureError",
     "CompletionFeedback",
     "ErrorClassification",
     "CompletionStatus",

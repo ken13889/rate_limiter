@@ -800,29 +800,9 @@ class RateLimitedRetryExecutor:
         )
 
     def _effective_request_timing(self, request: RateLimitedRequest) -> _EffectiveRequestTiming:
-        acquire_timeout_seconds = request.acquire_timeout_seconds
-        retry_max_elapsed_seconds = self._retry_policy.max_elapsed_seconds
-        busy_threshold_seconds = request.busy_threshold_seconds
-        if busy_threshold_seconds is None:
-            return _EffectiveRequestTiming(
-                acquire_timeout_seconds=acquire_timeout_seconds,
-                retry_max_elapsed_seconds=retry_max_elapsed_seconds,
-            )
-
-        if (
-            acquire_timeout_seconds is not None
-            and acquire_timeout_seconds < busy_threshold_seconds
-        ):
-            acquire_timeout_seconds = busy_threshold_seconds
-        if (
-            retry_max_elapsed_seconds is not None
-            and retry_max_elapsed_seconds < busy_threshold_seconds
-        ):
-            retry_max_elapsed_seconds = busy_threshold_seconds
-
         return _EffectiveRequestTiming(
-            acquire_timeout_seconds=acquire_timeout_seconds,
-            retry_max_elapsed_seconds=retry_max_elapsed_seconds,
+            acquire_timeout_seconds=request.acquire_timeout_seconds,
+            retry_max_elapsed_seconds=self._retry_policy.max_elapsed_seconds,
         )
 
     def _lease_elapsed_seconds(self, started_at: float, lease: LeaseLike | None) -> float:
@@ -1412,12 +1392,14 @@ class RateLimitedRetryExecutor:
                         return
                     finally:
                         if lease is not None and not lease_finalized:
+                            cleanup_error: Exception | None = None
                             try:
                                 await self._release_lease_after_stream_abandonment(lease)
                                 lease_finalized = True
                             except asyncio.CancelledError:
                                 raise
-                            except Exception as cleanup_exc:
+                            except Exception as exc:
+                                cleanup_error = exc
                                 self._log(
                                     logging.WARNING,
                                     "stream_cleanup_failed",
@@ -1427,10 +1409,17 @@ class RateLimitedRetryExecutor:
                                     base_job_id=base_job_id,
                                     limiter_job_id=limiter_job_id,
                                     attempt_number=attempt_number,
-                                    error_type=type(cleanup_exc).__name__,
+                                    error_type=type(exc).__name__,
                                     streaming=True,
                                 )
                             if not stream_completed:
+                                if cleanup_error is not None:
+                                    finish_job("failed")
+                                    raise UserVisibleError(
+                                        code="internal_finalization_failure",
+                                        message=self._internal_finalization_message(streaming=True),
+                                        retryable=False,
+                                    ) from None
                                 finish_job("cancelled")
 
         return _stream()

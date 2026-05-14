@@ -187,6 +187,10 @@ Timing inputs are validated before any Redis call is made: `busy_threshold_secon
 must be finite and greater than zero, and `timeout` for `acquire()` must be finite
 and greater than or equal to zero.
 
+The retry wrapper also keeps explicit caller budgets authoritative. Setting a large
+`busy_threshold_seconds` does not widen `acquire_timeout_seconds` or
+`RetryPolicy.max_elapsed_seconds`.
+
 ```python
 from essential_rate_limiter import DistributedRateLimiter, ModelBusyError, ModelLimits
 
@@ -353,6 +357,7 @@ The retry package exports:
 - Redis is the distributed coordination backend.
 - The default busy threshold is 30 minutes, configurable through `RedisLimiterSettings`.
 - The retry wrapper is part of the main `essential_rate_limiter` import surface.
+- `job_id` deduplication is scoped per model. If you intentionally reuse the same raw `job_id` across multiple models, pass `model=` to later release-style operations because model-less resolution becomes ambiguous.
 
 ## Cookbook
 

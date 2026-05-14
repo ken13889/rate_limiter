@@ -51,6 +51,32 @@ class DuplicateJobError(RateLimiterError):
         self.job_id = job_id
 
 
+class CleanupFailureError(RateLimiterError):
+    def __init__(
+        self,
+        *,
+        context: str,
+        job_id: str,
+        model: str,
+        failure_count: int = 1,
+    ) -> None:
+        if failure_count <= 1:
+            message = (
+                "lease cleanup failed "
+                f"during context={context!r} for job_id={job_id!r} on model={model!r}"
+            )
+        else:
+            message = (
+                f"{failure_count} lease cleanup tasks failed; first failure was "
+                f"context={context!r} for job_id={job_id!r} on model={model!r}"
+            )
+        super().__init__(message)
+        self.context = context
+        self.job_id = job_id
+        self.model = model
+        self.failure_count = failure_count
+
+
 class LeaseLostError(RateLimiterError):
     def __init__(self, *, job_id: str, model: str) -> None:
         super().__init__(

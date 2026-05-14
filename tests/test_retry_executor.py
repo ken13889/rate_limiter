@@ -46,6 +46,18 @@ class _LeaseStub:
 
 
 @dataclass(slots=True)
+class _CleanupReleaseLeaseStub(_LeaseStub):
+    cleanup_release_errors: list[BaseException] = field(default_factory=list)
+    cleanup_release_calls: int = 0
+
+    async def cleanup_release(self) -> bool:
+        self.cleanup_release_calls += 1
+        if self.cleanup_release_errors:
+            raise self.cleanup_release_errors.pop(0)
+        return True
+
+
+@dataclass(slots=True)
 class _LimiterStub:
     leases: list[_LeaseStub]
     acquire_calls: int = 0
@@ -812,7 +824,7 @@ async def test_execute_does_not_attach_success_wait_hint_to_feedback() -> None:
 
 
 @pytest.mark.asyncio
-async def test_execute_promotes_acquire_timeout_to_busy_threshold() -> None:
+async def test_execute_honors_explicit_acquire_timeout_over_busy_threshold() -> None:
     limiter = _LimiterStub(leases=[_LeaseStub(waited_seconds=0.0)])
     executor = RateLimitedRetryExecutor(
         limiter,
@@ -835,11 +847,11 @@ async def test_execute_promotes_acquire_timeout_to_busy_threshold() -> None:
     result = await executor.execute(object(), operation, request=request)
 
     assert result == "ok"
-    assert limiter.timeouts == [120.0]
+    assert limiter.timeouts == [30.0]
 
 
 @pytest.mark.asyncio
-async def test_execute_promotes_retry_budget_to_busy_threshold() -> None:
+async def test_execute_honors_retry_budget_even_when_busy_threshold_is_larger() -> None:
     limiter = _LimiterStub(leases=[_LeaseStub(waited_seconds=0.0), _LeaseStub(waited_seconds=0.0)])
     executor = RateLimitedRetryExecutor(
         limiter,
@@ -868,10 +880,12 @@ async def test_execute_promotes_retry_budget_to_busy_threshold() -> None:
             raise ConnectionError("temporary")
         return "ok"
 
-    result = await executor.execute(object(), operation, request=request)
+    with pytest.raises(RetryExhaustedError) as exc_info:
+        await executor.execute(object(), operation, request=request)
 
-    assert result == "ok"
-    assert calls == 2
+    assert exc_info.value.code == "retry_time_budget_exhausted"
+    assert calls == 1
+    assert limiter.acquire_calls == 1
 
 
 @pytest.mark.asyncio
@@ -1177,6 +1191,43 @@ async def test_execute_stream_releases_lease_when_consumer_stops_early() -> None
     assert lease.completions[0] is not None
     assert lease.completions[0].status == CompletionStatus.ERROR
     assert metrics.jobs_finished == ["cancelled"]
+
+
+@pytest.mark.asyncio
+async def test_execute_stream_surfaces_cleanup_failure_when_consumer_stops_early() -> None:
+    lease = _CleanupReleaseLeaseStub(
+        waited_seconds=0.2,
+        cleanup_release_errors=[RuntimeError("cleanup failed on internal host")],
+    )
+    metrics = _MetricsStub()
+    limiter = _LimiterStub(leases=[lease])
+    executor = RateLimitedRetryExecutor(
+        limiter,
+        retry_policy=RetryPolicy(max_attempts=1, initial_backoff_seconds=0.0),
+        metrics=metrics,
+    )
+
+    async def operation(client: object, context: Any) -> AsyncIterator[str]:
+        del client, context
+
+        async def _gen() -> AsyncIterator[str]:
+            yield "a"
+            await asyncio.sleep(0)
+            yield "b"
+
+        return _gen()
+
+    stream = await executor.execute_stream(object(), operation, request=_request())
+
+    iterator = stream.__aiter__()
+    assert await iterator.__anext__() == "a"
+    with pytest.raises(UserVisibleError) as exc_info:
+        await stream.aclose()
+
+    assert exc_info.value.code == "internal_finalization_failure"
+    assert "internal host" not in str(exc_info.value)
+    assert lease.cleanup_release_calls == 1
+    assert metrics.jobs_finished == ["failed"]
 
 
 @pytest.mark.asyncio

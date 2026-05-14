@@ -1336,9 +1336,40 @@ async def test_release_uses_job_model_when_caller_passes_wrong_model(
     released = await limiter_one.release("wrong-model-release", model="model-b")
 
     assert released is True
-    assert await redis_client.exists(f"{namespace}:job:wrong-model-release") == 0
+    assert await redis_client.exists(f"{namespace}:job:model-a:wrong-model-release") == 0
     assert await redis_client.zrange(limiter_one._backend._keys("model-a")[4], 0, -1) == []
     assert await redis_client.zrange(limiter_one._backend._keys("model-b")[4], 0, -1) == []
+
+
+@pytest.mark.asyncio
+async def test_same_job_id_can_be_reused_across_models_when_model_is_provided(
+    redis_limiters: tuple[DistributedRateLimiter, DistributedRateLimiter, str, object],
+) -> None:
+    limiter_one, _, namespace, redis_client = redis_limiters
+    limits = ModelLimits(rpm=60)
+
+    await limiter_one.acquire(
+        model="model-a",
+        limits=limits,
+        estimated_tokens=1,
+        job_id="shared-job-id",
+    )
+    await limiter_one.acquire(
+        model="model-b",
+        limits=limits,
+        estimated_tokens=1,
+        job_id="shared-job-id",
+    )
+
+    assert await redis_client.exists(f"{namespace}:job:model-a:shared-job-id") == 1
+    assert await redis_client.exists(f"{namespace}:job:model-b:shared-job-id") == 1
+
+    with pytest.raises(JobResolutionError):
+        await limiter_one.release("shared-job-id")
+
+    assert await limiter_one.release("shared-job-id", model="model-a") is True
+    assert await limiter_one.release("shared-job-id", model="model-b") is True
+    assert await redis_client.exists(f"{namespace}:job:index:shared-job-id") == 0
 
 
 @pytest.mark.asyncio

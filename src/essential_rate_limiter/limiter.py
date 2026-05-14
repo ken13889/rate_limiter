@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeVar, cast
 
 from .config import ModelLimits, RedisLimiterSettings
+from .errors import CleanupFailureError
 from .redis_backend import RedisBackend, RedisLease
 from .retry import _feedback_for_exception
 from .types import (
@@ -110,7 +111,7 @@ class _Slot:
         return self.lease
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        del exc, tb
+        del tb
         if self.lease is None:
             return None
         if exc_type is None:
@@ -128,6 +129,7 @@ class DistributedRateLimiter:
     def __init__(self, backend: RedisBackend) -> None:
         self._backend = backend
         self._background_cleanup_tasks: set[asyncio.Task[bool]] = set()
+        self._background_cleanup_failures: list[tuple[str, str, str, BaseException]] = []
 
     def _finalize_in_background(
         self,
@@ -153,6 +155,14 @@ class DistributedRateLimiter:
                     },
                 )
             except Exception:
+                self._background_cleanup_failures.append(
+                    (
+                        context,
+                        lease.job_id,
+                        lease.model,
+                        cast(BaseException, completed_task.exception()),
+                    )
+                )
                 LOGGER.warning(
                     "lease release failed during cleanup",
                     extra={
@@ -172,6 +182,16 @@ class DistributedRateLimiter:
                 *(asyncio.shield(task) for task in pending_tasks),
                 return_exceptions=True,
             )
+        if self._background_cleanup_failures:
+            context, job_id, model, exc = self._background_cleanup_failures[0]
+            failure_count = len(self._background_cleanup_failures)
+            self._background_cleanup_failures.clear()
+            raise CleanupFailureError(
+                context=context,
+                job_id=job_id,
+                model=model,
+                failure_count=failure_count,
+            ) from exc
 
     async def __aenter__(self) -> DistributedRateLimiter:
         return self
@@ -397,5 +417,13 @@ class DistributedRateLimiter:
             await asyncio.sleep(interval_seconds)
 
     async def aclose(self) -> None:
-        await self._drain_background_cleanup_tasks()
-        await self._backend.aclose()
+        cleanup_error: BaseException | None = None
+        try:
+            await self._drain_background_cleanup_tasks()
+        except BaseException as exc:
+            cleanup_error = exc
+        try:
+            await self._backend.aclose()
+        finally:
+            if cleanup_error is not None:
+                raise cleanup_error
