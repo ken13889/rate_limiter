@@ -3,8 +3,12 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from enum import Enum
+from typing import Generic, TypeVar
 
 from .config import ModelLimits
+
+
+ChunkT = TypeVar("ChunkT")
 
 
 class QueuePriority(str, Enum):
@@ -25,6 +29,40 @@ class ErrorClassification(str, Enum):
     CALLER = "caller"
     INTERNAL = "internal"
     UNKNOWN = "unknown"
+
+
+class RetryProgressStage(str, Enum):
+    JOB_STARTED = "job_started"
+    WAITING_FOR_CAPACITY = "waiting_for_capacity"
+    ATTEMPT_STARTED = "attempt_started"
+    RETRY_SCHEDULED = "retry_scheduled"
+    QUEUE_DEFERRAL_RESCHEDULED = "queue_deferral_rescheduled"
+    JOB_SUCCEEDED = "job_succeeded"
+    JOB_FAILED = "job_failed"
+
+
+@dataclass(frozen=True, slots=True)
+class RetryProgressEvent:
+    stage: RetryProgressStage
+    provider: str
+    model: str
+    operation: str
+    base_job_id: str
+    streaming: bool
+    attempt_number: int | None = None
+    max_attempts: int | None = None
+    limiter_job_id: str | None = None
+    retryable: bool | None = None
+    reason: str | None = None
+    retry_delay_seconds: float | None = None
+    wait_seconds: float | None = None
+    execution_seconds: float | None = None
+    message: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RetryStreamChunk(Generic[ChunkT]):
+    chunk: ChunkT
 
 
 @dataclass(frozen=True, slots=True)

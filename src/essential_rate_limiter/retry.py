@@ -24,8 +24,23 @@ from .errors import (
     RateLimiterError,
 )
 from .retry_errors import RetryExhaustedError, StreamInterruptedError, UserVisibleError
-from .retry_observability import NoOpRetryMetrics, NoOpSpanRecorder, RetryMetrics, SpanRecorder
-from .types import CompletionFeedback, CompletionStatus, ErrorClassification
+from .retry_observability import (
+    NoOpRetryMetrics,
+    NoOpSpanRecorder,
+    RetryLogPolicy,
+    RetryMetrics,
+    RetryObservability,
+    RetryProgressCallback,
+    SpanRecorder,
+)
+from .types import (
+    CompletionFeedback,
+    CompletionStatus,
+    ErrorClassification,
+    RetryProgressEvent,
+    RetryProgressStage,
+    RetryStreamChunk,
+)
 
 ResultT = TypeVar("ResultT")
 ChunkT = TypeVar("ChunkT")
@@ -707,18 +722,30 @@ class RateLimitedRetryExecutor:
         self,
         limiter: RateLimiterLike,
         *,
+        observability: RetryObservability | None = None,
         retry_policy: RetryPolicy | None = None,
         logger: logging.Logger | None = None,
         metrics: RetryMetrics | None = None,
         span_recorder: SpanRecorder | None = None,
+        log_policy: RetryLogPolicy | None = None,
+        progress_callback: RetryProgressCallback | None = None,
         rng: random.Random | None = None,
         attempt_execution_gate: AttemptExecutionGateLike | None = None,
     ) -> None:
+        observability_bundle = observability or RetryObservability()
         self._limiter = limiter
         self._retry_policy = retry_policy or RetryPolicy()
-        self._logger = logger or logging.getLogger("essential_rate_limiter.retry")
-        self._metrics = metrics or NoOpRetryMetrics()
-        self._span_recorder = span_recorder or NoOpSpanRecorder()
+        self._logger = (
+            logger
+            or observability_bundle.logger
+            or logging.getLogger("essential_rate_limiter.retry")
+        )
+        self._metrics = metrics or observability_bundle.metrics or NoOpRetryMetrics()
+        self._span_recorder = (
+            span_recorder or observability_bundle.span_recorder or NoOpSpanRecorder()
+        )
+        self._log_policy = log_policy or observability_bundle.log_policy or RetryLogPolicy.production()
+        self._progress_callback = progress_callback or observability_bundle.progress_callback
         self._rng = rng or random.Random()
         self._attempt_execution_gate = attempt_execution_gate
 
@@ -823,6 +850,7 @@ class RateLimitedRetryExecutor:
         classify_exception: ExceptionClassifier | None = None,
         result_feedback: ResultFeedbackFactory = default_result_feedback,
         exception_feedback: ExceptionFeedbackFactory = default_exception_feedback,
+        progress_callback: RetryProgressCallback | None = None,
     ) -> ResultT:
         base_job_id = request.job_id or uuid.uuid4().hex
         provider = request.provider_name
@@ -832,6 +860,15 @@ class RateLimitedRetryExecutor:
         effective_timing = self._effective_request_timing(request)
         started_at = asyncio.get_running_loop().time()
         self._metrics.job_started(provider=provider, model=model, operation=operation_name)
+        await self._emit_progress(
+            stage=RetryProgressStage.JOB_STARTED,
+            provider=provider,
+            model=model,
+            operation=operation_name,
+            base_job_id=base_job_id,
+            streaming=False,
+            progress_callback=progress_callback,
+        )
 
         with self._span_recorder.span(
             "rate_limiter_retry.job",
@@ -860,6 +897,23 @@ class RateLimitedRetryExecutor:
                             outcome="failed",
                             duration_seconds=asyncio.get_running_loop().time() - started_at,
                         )
+                        await self._emit_progress(
+                            stage=RetryProgressStage.JOB_FAILED,
+                            provider=provider,
+                            model=model,
+                            operation=operation_name,
+                            base_job_id=base_job_id,
+                            streaming=False,
+                            attempt_number=attempt_number,
+                            max_attempts=self._retry_policy.max_attempts,
+                            retryable=False,
+                            reason="retry_time_budget_exhausted",
+                            message=(
+                                "The request could not be completed within the retry time limit. "
+                                "Please try again later."
+                            ),
+                            progress_callback=progress_callback,
+                        )
                         raise RetryExhaustedError(
                             code="retry_time_budget_exhausted",
                             message=(
@@ -886,6 +940,7 @@ class RateLimitedRetryExecutor:
                             classifier=classifier,
                             result_feedback=result_feedback,
                             exception_feedback=exception_feedback,
+                            progress_callback=progress_callback,
                         )
                         self._metrics.job_finished(
                             provider=provider,
@@ -893,6 +948,19 @@ class RateLimitedRetryExecutor:
                             operation=operation_name,
                             outcome="success",
                             duration_seconds=asyncio.get_running_loop().time() - started_at,
+                        )
+                        await self._emit_progress(
+                            stage=RetryProgressStage.JOB_SUCCEEDED,
+                            provider=provider,
+                            model=model,
+                            operation=operation_name,
+                            base_job_id=base_job_id,
+                            streaming=False,
+                            attempt_number=attempt_number,
+                            max_attempts=self._retry_policy.max_attempts,
+                            execution_seconds=attempt.elapsed_seconds,
+                            wait_seconds=attempt.wait_seconds,
+                            progress_callback=progress_callback,
                         )
                         self._log(
                             logging.INFO,
@@ -925,6 +993,20 @@ class RateLimitedRetryExecutor:
                                 operation=operation_name,
                                 outcome="failed",
                                 duration_seconds=asyncio.get_running_loop().time() - started_at,
+                            )
+                            await self._emit_progress(
+                                stage=RetryProgressStage.JOB_FAILED,
+                                provider=provider,
+                                model=model,
+                                operation=operation_name,
+                                base_job_id=base_job_id,
+                                streaming=False,
+                                attempt_number=attempt_number,
+                                max_attempts=self._retry_policy.max_attempts,
+                                retryable=exc.retryable,
+                                reason=exc.code,
+                                message=str(exc),
+                                progress_callback=progress_callback,
                             )
                             self._log(
                                 logging.ERROR,
@@ -975,6 +1057,22 @@ class RateLimitedRetryExecutor:
                                 outcome="failed",
                                 duration_seconds=asyncio.get_running_loop().time() - started_at,
                             )
+                            await self._emit_progress(
+                                stage=RetryProgressStage.JOB_FAILED,
+                                provider=provider,
+                                model=model,
+                                operation=operation_name,
+                                base_job_id=base_job_id,
+                                streaming=False,
+                                attempt_number=attempt_number,
+                                max_attempts=self._retry_policy.max_attempts,
+                                retryable=False,
+                                reason="retry_time_budget_exhausted",
+                                message=(
+                                    "The request could not be completed within the retry time limit."
+                                ),
+                                progress_callback=progress_callback,
+                            )
                             self._log(
                                 logging.ERROR,
                                 "job_failed",
@@ -1004,6 +1102,20 @@ class RateLimitedRetryExecutor:
                                 reason=exc.code,
                                 delay_seconds=retry_delay,
                             )
+                            await self._emit_progress(
+                                stage=RetryProgressStage.RETRY_SCHEDULED,
+                                provider=provider,
+                                model=model,
+                                operation=operation_name,
+                                base_job_id=base_job_id,
+                                streaming=False,
+                                attempt_number=attempt_number,
+                                max_attempts=self._retry_policy.max_attempts,
+                                reason=exc.code,
+                                retry_delay_seconds=retry_delay,
+                                retryable=True,
+                                progress_callback=progress_callback,
+                            )
                             self._log(
                                 logging.INFO,
                                 "retry_scheduled",
@@ -1016,6 +1128,20 @@ class RateLimitedRetryExecutor:
                                 user_code=exc.code,
                             )
                         else:
+                            await self._emit_progress(
+                                stage=RetryProgressStage.QUEUE_DEFERRAL_RESCHEDULED,
+                                provider=provider,
+                                model=model,
+                                operation=operation_name,
+                                base_job_id=base_job_id,
+                                streaming=False,
+                                attempt_number=attempt_number,
+                                max_attempts=self._retry_policy.max_attempts,
+                                reason=exc.code,
+                                retry_delay_seconds=retry_delay,
+                                retryable=exc.retryable,
+                                progress_callback=progress_callback,
+                            )
                             self._log(
                                 logging.INFO,
                                 "queue_deferral_rescheduled",
@@ -1052,6 +1178,7 @@ class RateLimitedRetryExecutor:
         classify_exception: ExceptionClassifier | None = None,
         result_feedback: StreamResultFeedbackFactory | None = default_result_feedback,
         exception_feedback: ExceptionFeedbackFactory = default_exception_feedback,
+        progress_callback: RetryProgressCallback | None = None,
     ) -> AsyncIterator[ChunkT]:
         classifier = classify_exception or default_exception_classifier
         base_job_id = request.job_id or uuid.uuid4().hex
@@ -1063,6 +1190,15 @@ class RateLimitedRetryExecutor:
         async def _stream() -> AsyncIterator[ChunkT]:
             started_at = asyncio.get_running_loop().time()
             self._metrics.job_started(provider=provider, model=model, operation=operation_name)
+            await self._emit_progress(
+                stage=RetryProgressStage.JOB_STARTED,
+                provider=provider,
+                model=model,
+                operation=operation_name,
+                base_job_id=base_job_id,
+                streaming=True,
+                progress_callback=progress_callback,
+            )
             with self._span_recorder.span(
                 "rate_limiter_retry.job",
                 attributes={
@@ -1099,6 +1235,23 @@ class RateLimitedRetryExecutor:
                         max_elapsed_seconds=effective_timing.retry_max_elapsed_seconds,
                     ):
                         finish_job("failed")
+                        await self._emit_progress(
+                            stage=RetryProgressStage.JOB_FAILED,
+                            provider=provider,
+                            model=model,
+                            operation=operation_name,
+                            base_job_id=base_job_id,
+                            streaming=True,
+                            attempt_number=attempt_number,
+                            max_attempts=self._retry_policy.max_attempts,
+                            retryable=False,
+                            reason="retry_time_budget_exhausted",
+                            message=(
+                                "The request could not be completed within the retry time limit. "
+                                "Please try again later."
+                            ),
+                            progress_callback=progress_callback,
+                        )
                         raise RetryExhaustedError(
                             code="retry_time_budget_exhausted",
                             message=(
@@ -1123,6 +1276,18 @@ class RateLimitedRetryExecutor:
                     lease_finalized = False
                     try:
                         try:
+                            await self._emit_progress(
+                                stage=RetryProgressStage.WAITING_FOR_CAPACITY,
+                                provider=provider,
+                                model=model,
+                                operation=operation_name,
+                                base_job_id=base_job_id,
+                                streaming=True,
+                                attempt_number=attempt_number,
+                                max_attempts=self._retry_policy.max_attempts,
+                                limiter_job_id=limiter_job_id,
+                                progress_callback=progress_callback,
+                            )
                             async with self._execution_gate():
                                 lease = await self._limiter.acquire(
                                     model=request.model,
@@ -1142,6 +1307,19 @@ class RateLimitedRetryExecutor:
                                     provider=provider,
                                     model=model,
                                     operation=operation_name,
+                                )
+                                await self._emit_progress(
+                                    stage=RetryProgressStage.ATTEMPT_STARTED,
+                                    provider=provider,
+                                    model=model,
+                                    operation=operation_name,
+                                    base_job_id=base_job_id,
+                                    streaming=True,
+                                    attempt_number=attempt_number,
+                                    max_attempts=self._retry_policy.max_attempts,
+                                    limiter_job_id=limiter_job_id,
+                                    wait_seconds=getattr(lease, "waited_seconds", None),
+                                    progress_callback=progress_callback,
                                 )
                                 stream_result = operation(client, context)
                                 stream = (
@@ -1195,6 +1373,21 @@ class RateLimitedRetryExecutor:
                                         safe_message=self._internal_finalization_message(streaming=True),
                                         streaming=True,
                                     )
+                                    await self._emit_progress(
+                                        stage=RetryProgressStage.JOB_FAILED,
+                                        provider=provider,
+                                        model=model,
+                                        operation=operation_name,
+                                        base_job_id=base_job_id,
+                                        streaming=True,
+                                        attempt_number=attempt_number,
+                                        max_attempts=self._retry_policy.max_attempts,
+                                        limiter_job_id=limiter_job_id,
+                                        retryable=False,
+                                        reason="internal_finalization_failure",
+                                        message=self._internal_finalization_message(streaming=True),
+                                        progress_callback=progress_callback,
+                                    )
                                     raise UserVisibleError(
                                         code="internal_finalization_failure",
                                         message=self._internal_finalization_message(streaming=True),
@@ -1210,8 +1403,39 @@ class RateLimitedRetryExecutor:
                                     wait_seconds=getattr(lease, "waited_seconds", None),
                                 )
 
+                            self._log(
+                                logging.WARNING if decision.retryable else logging.ERROR,
+                                "attempt_failed",
+                                provider=provider,
+                                model=model,
+                                operation=operation_name,
+                                base_job_id=base_job_id,
+                                limiter_job_id=limiter_job_id,
+                                attempt_number=attempt_number,
+                                error_type=type(exc).__name__,
+                                retryable=decision.retryable,
+                                user_code=decision.user_code,
+                                safe_message=decision.user_message,
+                                streaming=True,
+                            )
+
                             if stream_started:
                                 finish_job("failed")
+                                await self._emit_progress(
+                                    stage=RetryProgressStage.JOB_FAILED,
+                                    provider=provider,
+                                    model=model,
+                                    operation=operation_name,
+                                    base_job_id=base_job_id,
+                                    streaming=True,
+                                    attempt_number=attempt_number,
+                                    max_attempts=self._retry_policy.max_attempts,
+                                    limiter_job_id=limiter_job_id,
+                                    retryable=False,
+                                    reason="stream_interrupted",
+                                    message="The streamed response ended unexpectedly.",
+                                    progress_callback=progress_callback,
+                                )
                                 self._log(
                                     logging.ERROR,
                                     "job_failed",
@@ -1257,6 +1481,21 @@ class RateLimitedRetryExecutor:
                                 )
                             ):
                                 finish_job("failed")
+                                await self._emit_progress(
+                                    stage=RetryProgressStage.JOB_FAILED,
+                                    provider=provider,
+                                    model=model,
+                                    operation=operation_name,
+                                    base_job_id=base_job_id,
+                                    streaming=True,
+                                    attempt_number=attempt_number,
+                                    max_attempts=self._retry_policy.max_attempts,
+                                    limiter_job_id=limiter_job_id,
+                                    retryable=decision.retryable,
+                                    reason=decision.user_code,
+                                    message=decision.user_message,
+                                    progress_callback=progress_callback,
+                                )
                                 self._log(
                                     logging.ERROR,
                                     "job_failed",
@@ -1300,6 +1539,24 @@ class RateLimitedRetryExecutor:
                                 extra_delay_seconds=retry_delay,
                             ):
                                 finish_job("failed")
+                                await self._emit_progress(
+                                    stage=RetryProgressStage.JOB_FAILED,
+                                    provider=provider,
+                                    model=model,
+                                    operation=operation_name,
+                                    base_job_id=base_job_id,
+                                    streaming=True,
+                                    attempt_number=attempt_number,
+                                    max_attempts=self._retry_policy.max_attempts,
+                                    limiter_job_id=limiter_job_id,
+                                    retryable=False,
+                                    reason="retry_time_budget_exhausted",
+                                    message=(
+                                        "The request could not be completed within the retry time limit. "
+                                        "Please try again later."
+                                    ),
+                                    progress_callback=progress_callback,
+                                )
                                 raise RetryExhaustedError(
                                     code="retry_time_budget_exhausted",
                                     message=(
@@ -1315,6 +1572,61 @@ class RateLimitedRetryExecutor:
                                     operation=operation_name,
                                     reason=decision.user_code,
                                     delay_seconds=retry_delay,
+                                )
+                                await self._emit_progress(
+                                    stage=RetryProgressStage.RETRY_SCHEDULED,
+                                    provider=provider,
+                                    model=model,
+                                    operation=operation_name,
+                                    base_job_id=base_job_id,
+                                    streaming=True,
+                                    attempt_number=attempt_number,
+                                    max_attempts=self._retry_policy.max_attempts,
+                                    limiter_job_id=limiter_job_id,
+                                    reason=decision.user_code,
+                                    retry_delay_seconds=retry_delay,
+                                    retryable=True,
+                                    progress_callback=progress_callback,
+                                )
+                                self._log(
+                                    logging.INFO,
+                                    "retry_scheduled",
+                                    provider=provider,
+                                    model=model,
+                                    operation=operation_name,
+                                    base_job_id=base_job_id,
+                                    attempt_number=attempt_number,
+                                    retry_delay_seconds=retry_delay,
+                                    user_code=decision.user_code,
+                                    streaming=True,
+                                )
+                            else:
+                                await self._emit_progress(
+                                    stage=RetryProgressStage.QUEUE_DEFERRAL_RESCHEDULED,
+                                    provider=provider,
+                                    model=model,
+                                    operation=operation_name,
+                                    base_job_id=base_job_id,
+                                    streaming=True,
+                                    attempt_number=attempt_number,
+                                    max_attempts=self._retry_policy.max_attempts,
+                                    limiter_job_id=limiter_job_id,
+                                    reason=decision.user_code,
+                                    retry_delay_seconds=retry_delay,
+                                    retryable=decision.retryable,
+                                    progress_callback=progress_callback,
+                                )
+                                self._log(
+                                    logging.INFO,
+                                    "queue_deferral_rescheduled",
+                                    provider=provider,
+                                    model=model,
+                                    operation=operation_name,
+                                    base_job_id=base_job_id,
+                                    attempt_number=attempt_number,
+                                    retry_delay_seconds=retry_delay,
+                                    user_code=decision.user_code,
+                                    streaming=True,
                                 )
                             if retry_delay > 0:
                                 await asyncio.sleep(retry_delay)
@@ -1362,6 +1674,21 @@ class RateLimitedRetryExecutor:
                                 safe_message=self._internal_finalization_message(streaming=True),
                                 streaming=True,
                             )
+                            await self._emit_progress(
+                                stage=RetryProgressStage.JOB_FAILED,
+                                provider=provider,
+                                model=model,
+                                operation=operation_name,
+                                base_job_id=base_job_id,
+                                streaming=True,
+                                attempt_number=attempt_number,
+                                max_attempts=self._retry_policy.max_attempts,
+                                limiter_job_id=limiter_job_id,
+                                retryable=False,
+                                reason="internal_finalization_failure",
+                                message=self._internal_finalization_message(streaming=True),
+                                progress_callback=progress_callback,
+                            )
                             raise UserVisibleError(
                                 code="internal_finalization_failure",
                                 message=self._internal_finalization_message(streaming=True),
@@ -1377,6 +1704,20 @@ class RateLimitedRetryExecutor:
                             wait_seconds=getattr(lease, "waited_seconds", None),
                         )
                         finish_job("success")
+                        await self._emit_progress(
+                            stage=RetryProgressStage.JOB_SUCCEEDED,
+                            provider=provider,
+                            model=model,
+                            operation=operation_name,
+                            base_job_id=base_job_id,
+                            streaming=True,
+                            attempt_number=attempt_number,
+                            max_attempts=self._retry_policy.max_attempts,
+                            limiter_job_id=limiter_job_id,
+                            execution_seconds=elapsed_seconds,
+                            wait_seconds=getattr(lease, "waited_seconds", None),
+                            progress_callback=progress_callback,
+                        )
                         self._log(
                             logging.INFO,
                             "job_succeeded",
@@ -1424,6 +1765,83 @@ class RateLimitedRetryExecutor:
 
         return _stream()
 
+    async def execute_stream_events(
+        self,
+        client: ClientT,
+        operation: Callable[[ClientT, AttemptContext], AsyncIterator[ChunkT] | Awaitable[AsyncIterator[ChunkT]]],
+        *,
+        request: RateLimitedRequest,
+        classify_exception: ExceptionClassifier | None = None,
+        result_feedback: StreamResultFeedbackFactory | None = default_result_feedback,
+        exception_feedback: ExceptionFeedbackFactory = default_exception_feedback,
+        progress_callback: RetryProgressCallback | None = None,
+    ) -> AsyncIterator[RetryProgressEvent | RetryStreamChunk[ChunkT]]:
+        queue: asyncio.Queue[object] = asyncio.Queue()
+        sentinel = object()
+        stream_failure: BaseException | None = None
+
+        async def queue_progress_event(event: RetryProgressEvent) -> None:
+            queue.put_nowait(event)
+            if progress_callback is None:
+                return
+            callback_result = progress_callback(event)
+            if inspect.isawaitable(callback_result):
+                await callback_result
+
+        stream = await self.execute_stream(
+            client,
+            operation,
+            request=request,
+            classify_exception=classify_exception,
+            result_feedback=result_feedback,
+            exception_feedback=exception_feedback,
+            progress_callback=queue_progress_event,
+        )
+
+        async def pump_stream() -> None:
+            nonlocal stream_failure
+            try:
+                async for chunk in stream:
+                    queue.put_nowait(RetryStreamChunk(chunk=chunk))
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:
+                stream_failure = exc
+            finally:
+                queue.put_nowait(sentinel)
+
+        pump_task = asyncio.create_task(
+            pump_stream(),
+            name="essential-rate-limiter-stream-events",
+        )
+
+        async def _events() -> AsyncIterator[RetryProgressEvent | RetryStreamChunk[ChunkT]]:
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is sentinel:
+                        break
+                    yield cast(RetryProgressEvent | RetryStreamChunk[ChunkT], item)
+                if stream_failure is not None:
+                    raise stream_failure
+            finally:
+                aclose = getattr(stream, "aclose", None)
+                if callable(aclose):
+                    try:
+                        close_result = aclose()
+                        if inspect.isawaitable(close_result):
+                            await close_result
+                    except Exception:
+                        pass
+                if not pump_task.done():
+                    pump_task.cancel()
+                    try:
+                        await pump_task
+                    except asyncio.CancelledError:
+                        pass
+
+        return _events()
+
     async def _execute_attempt(
         self,
         client: ClientT,
@@ -1439,6 +1857,7 @@ class RateLimitedRetryExecutor:
         classifier: ExceptionClassifier,
         result_feedback: ResultFeedbackFactory,
         exception_feedback: ExceptionFeedbackFactory,
+        progress_callback: RetryProgressCallback | None,
     ) -> SuccessfulAttempt[ResultT]:
         limiter_job_id = f"{base_job_id}-attempt-{limiter_attempt_number}"
         context = AttemptContext(
@@ -1465,6 +1884,18 @@ class RateLimitedRetryExecutor:
         ):
             lease: LeaseLike | None = None
             try:
+                await self._emit_progress(
+                    stage=RetryProgressStage.WAITING_FOR_CAPACITY,
+                    provider=provider,
+                    model=model,
+                    operation=operation_name,
+                    base_job_id=base_job_id,
+                    streaming=False,
+                    attempt_number=attempt_number,
+                    max_attempts=self._retry_policy.max_attempts,
+                    limiter_job_id=limiter_job_id,
+                    progress_callback=progress_callback,
+                )
                 async with self._execution_gate():
                     lease = await self._limiter.acquire(
                         model=request.model,
@@ -1480,6 +1911,19 @@ class RateLimitedRetryExecutor:
                         provider=provider,
                         model=model,
                         operation=operation_name,
+                    )
+                    await self._emit_progress(
+                        stage=RetryProgressStage.ATTEMPT_STARTED,
+                        provider=provider,
+                        model=model,
+                        operation=operation_name,
+                        base_job_id=base_job_id,
+                        streaming=False,
+                        attempt_number=attempt_number,
+                        max_attempts=self._retry_policy.max_attempts,
+                        limiter_job_id=limiter_job_id,
+                        wait_seconds=getattr(lease, "waited_seconds", None),
+                        progress_callback=progress_callback,
                     )
                     operation_result = operation(client, context)
                     result = (
@@ -1626,7 +2070,74 @@ class RateLimitedRetryExecutor:
     ) -> None:
         await lease.complete(feedback)
 
+    async def _dispatch_progress_event(
+        self,
+        event: RetryProgressEvent,
+        *,
+        progress_callback: RetryProgressCallback | None,
+    ) -> None:
+        callbacks: list[RetryProgressCallback] = []
+        for callback in (self._progress_callback, progress_callback):
+            if callback is None:
+                continue
+            if any(callback is existing for existing in callbacks):
+                continue
+            callbacks.append(callback)
+
+        for callback in callbacks:
+            try:
+                callback_result = callback(event)
+                if inspect.isawaitable(callback_result):
+                    await cast(Awaitable[Any], callback_result)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                continue
+
+    async def _emit_progress(
+        self,
+        *,
+        stage: RetryProgressStage,
+        provider: str,
+        model: str,
+        operation: str,
+        base_job_id: str,
+        streaming: bool,
+        progress_callback: RetryProgressCallback | None,
+        attempt_number: int | None = None,
+        max_attempts: int | None = None,
+        limiter_job_id: str | None = None,
+        retryable: bool | None = None,
+        reason: str | None = None,
+        retry_delay_seconds: float | None = None,
+        wait_seconds: float | None = None,
+        execution_seconds: float | None = None,
+        message: str | None = None,
+    ) -> None:
+        await self._dispatch_progress_event(
+            RetryProgressEvent(
+                stage=stage,
+                provider=provider,
+                model=model,
+                operation=operation,
+                base_job_id=base_job_id,
+                streaming=streaming,
+                attempt_number=attempt_number,
+                max_attempts=max_attempts,
+                limiter_job_id=limiter_job_id,
+                retryable=retryable,
+                reason=reason,
+                retry_delay_seconds=retry_delay_seconds,
+                wait_seconds=wait_seconds,
+                execution_seconds=execution_seconds,
+                message=message,
+            ),
+            progress_callback=progress_callback,
+        )
+
     def _log(self, level: int, event: str, **fields: Any) -> None:
+        if not self._log_policy.should_log(level=level, event=event, fields=fields):
+            return
         self._logger.log(level, event, extra={"event": event, **fields})
 
     def _internal_finalization_message(self, *, streaming: bool = False) -> str:

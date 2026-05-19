@@ -148,11 +148,47 @@ Observability surface:
 - `PrometheusRetryMetrics` exposes counters, histograms, and inflight gauges for jobs, attempts, waits, and retry delays
 - `LokiJsonFormatter` produces structured JSON logs that work well with Loki or Alloy ingestion
 - `TempoSpanRecorder` emits OpenTelemetry spans when `opentelemetry-api` is installed
+- `RetryObservability` bundles metrics, spans, logger, log policy, and a progress callback into one importable object that can be passed from a hosting web app
+- `RetryLogPolicy.production()` is now the safe default: keep metrics and spans rich, but only log terminal/operationally important failures unless you opt into `RetryLogPolicy.verbose()` for debugging
+
+Website integration example:
+
+```python
+from essential_rate_limiter import (
+    PrometheusRetryMetrics,
+    RateLimitedRetryExecutor,
+    RetryLogPolicy,
+    RetryObservability,
+    maybe_tempo_span_recorder,
+)
+
+progress_events: list[object] = []
+
+observability = RetryObservability(
+    metrics=PrometheusRetryMetrics(registry=prometheus_registry),
+    span_recorder=maybe_tempo_span_recorder(enabled=True),
+    log_policy=RetryLogPolicy.production(),
+    progress_callback=progress_events.append,
+)
+
+executor = RateLimitedRetryExecutor(
+    limiter,
+    observability=observability,
+)
+```
+
+This library stays provider-neutral. If your platform already uses Grafana with Prometheus, Tempo, Alloy, or OpenMeter, pass the services or adapters you already own into `RetryObservability` instead of wiring another observability stack inside the library.
 
 Streaming example:
 
 ```python
-from essential_rate_limiter import ModelLimits, RateLimitedRequest, RateLimitedRetryExecutor
+from essential_rate_limiter import (
+    ModelLimits,
+    RateLimitedRequest,
+    RateLimitedRetryExecutor,
+    RetryProgressEvent,
+    RetryStreamChunk,
+)
 
 executor = RateLimitedRetryExecutor(limiter)
 request = RateLimitedRequest(
@@ -172,6 +208,26 @@ stream = await executor.execute_stream(
 async for chunk in stream:
     print(chunk)
 ```
+
+If you want UI-friendly backend progress without parsing logs, use `execute_stream_events()` instead:
+
+```python
+stream = await executor.execute_stream_events(
+    client,
+    stream_provider,
+    request=request,
+)
+
+async for item in stream:
+    if isinstance(item, RetryProgressEvent):
+        print(item.stage, item.attempt_number, item.reason)
+        continue
+
+    if isinstance(item, RetryStreamChunk):
+        print(item.chunk)
+```
+
+`execute_stream_events()` yields a small essential event set intended for UI status updates: job start, waiting for limiter capacity, attempt start, retry scheduling, queue deferral rescheduling, success, and terminal failure.
 
 If the provider fails before the first chunk, the wrapper can retry. If it fails after output has already started, the wrapper raises `StreamInterruptedError` instead of replaying a partially visible response.
 
@@ -361,9 +417,13 @@ The retry package exports:
 
 ## Cookbook
 
-The live probe script is in `cookbook/live_poem_burst_probe.py`.
+The cookbook now includes:
 
-It requires the `cookbook` extra because it uses `httpx` for direct provider HTTP calls:
+- `cookbook/retry_observability_examples.md` for copy-paste examples covering `RetryObservability`, `RetryLogPolicy`, executor-level and per-call progress callbacks, `execute_stream()`, `execute_stream_events()`, and SSE/WebSocket bridging.
+- `cookbook/live_openai_stream_retry_probe.py` for a live `.env`-driven OpenAI streaming probe that prints structured progress events and streamed text.
+- the other live probe scripts under `cookbook/` for provider-specific burst, retry, and header diagnostics.
+
+The live probes require the `cookbook` extra because they use `httpx` for direct provider HTTP calls:
 
 ```bash
 python -m pip install .[cookbook]

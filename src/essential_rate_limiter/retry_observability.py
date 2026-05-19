@@ -5,7 +5,10 @@ import logging
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any, Protocol
+
+from .types import RetryProgressEvent
 
 
 class RetryMetrics(Protocol):
@@ -43,6 +46,10 @@ class RetryMetrics(Protocol):
         reason: str,
         delay_seconds: float,
     ) -> None: ...
+
+
+class RetryProgressCallback(Protocol):
+    def __call__(self, event: RetryProgressEvent) -> Any: ...
 
 
 class NoOpRetryMetrics:
@@ -85,6 +92,63 @@ class NoOpRetryMetrics:
         delay_seconds: float,
     ) -> None:
         del provider, model, operation, reason, delay_seconds
+
+
+@dataclass(frozen=True, slots=True)
+class RetryLogPolicy:
+    log_job_succeeded: bool = False
+    log_retry_scheduled: bool = False
+    log_queue_deferrals: bool = False
+    log_retryable_attempt_failures: bool = False
+    log_non_retryable_attempt_failures: bool = False
+    log_job_failures: bool = True
+    log_finalization_failures: bool = True
+    log_stream_cleanup_failures: bool = True
+
+    @classmethod
+    def production(cls) -> RetryLogPolicy:
+        return cls()
+
+    @classmethod
+    def verbose(cls) -> RetryLogPolicy:
+        return cls(
+            log_job_succeeded=True,
+            log_retry_scheduled=True,
+            log_queue_deferrals=True,
+            log_retryable_attempt_failures=True,
+            log_non_retryable_attempt_failures=True,
+            log_job_failures=True,
+            log_finalization_failures=True,
+            log_stream_cleanup_failures=True,
+        )
+
+    def should_log(self, *, level: int, event: str, fields: Mapping[str, Any]) -> bool:
+        if event == "job_succeeded":
+            return self.log_job_succeeded
+        if event == "retry_scheduled":
+            return self.log_retry_scheduled
+        if event == "queue_deferral_rescheduled":
+            return self.log_queue_deferrals
+        if event == "attempt_failed":
+            if fields.get("retryable") is True:
+                return self.log_retryable_attempt_failures
+            return self.log_non_retryable_attempt_failures
+        if event == "job_failed":
+            return self.log_job_failures
+        if event == "attempt_finalization_failed":
+            return self.log_finalization_failures
+        if event == "stream_cleanup_failed":
+            return self.log_stream_cleanup_failures
+        return level >= logging.ERROR
+
+
+@dataclass(frozen=True, slots=True)
+class RetryObservability:
+    logger: logging.Logger | None = None
+    metrics: RetryMetrics | None = None
+    span_recorder: SpanRecorder | None = None
+    log_policy: RetryLogPolicy | None = None
+    progress_callback: RetryProgressCallback | None = None
 
 
 class PrometheusRetryMetrics:

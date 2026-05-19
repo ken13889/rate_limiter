@@ -14,10 +14,16 @@ from essential_rate_limiter import (
     PrometheusRetryMetrics,
     RateLimitedRequest,
     RateLimitedRetryExecutor,
+    RetryLogPolicy,
+    RetryObservability,
+    RetryProgressCallback,
+    RetryProgressEvent,
+    RetryProgressStage,
     RateLimitBackoffSettings,
     RetryExhaustedError,
     RetryPolicy,
     RedisLimiterSettings,
+    RetryStreamChunk,
     StreamInterruptedError,
     TempoSpanRecorder,
     UserVisibleError,
@@ -61,6 +67,12 @@ def test_retry_surface_is_available_from_main_package() -> None:
     assert NoOpRetryMetrics.__name__ == "NoOpRetryMetrics"
     assert NoOpSpanRecorder.__name__ == "NoOpSpanRecorder"
     assert PrometheusRetryMetrics.__name__ == "PrometheusRetryMetrics"
+    assert RetryLogPolicy.__name__ == "RetryLogPolicy"
+    assert RetryObservability.__name__ == "RetryObservability"
+    assert RetryProgressCallback.__name__ == "RetryProgressCallback"
+    assert RetryProgressEvent.__name__ == "RetryProgressEvent"
+    assert RetryProgressStage.__name__ == "RetryProgressStage"
+    assert RetryStreamChunk.__name__ == "RetryStreamChunk"
     assert LokiJsonFormatter.__name__ == "LokiJsonFormatter"
     assert TempoSpanRecorder.__name__ == "TempoSpanRecorder"
     assert default_exception_classifier.__name__ == "default_exception_classifier"

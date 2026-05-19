@@ -36,6 +36,9 @@ from .retry_observability import (
     NoOpRetryMetrics,
     NoOpSpanRecorder,
     PrometheusRetryMetrics,
+    RetryLogPolicy,
+    RetryObservability,
+    RetryProgressCallback,
     TempoSpanRecorder,
     maybe_tempo_span_recorder,
 )
@@ -53,6 +56,9 @@ from .types import (
     QueueEstimate,
     QueuePriority,
     QueueWarningKind,
+    RetryProgressEvent,
+    RetryProgressStage,
+    RetryStreamChunk,
 )
 
 try:
@@ -91,6 +97,12 @@ __all__ = [
     "QueuePriority",
     "QueueWarningKind",
     "PrometheusRetryMetrics",
+    "RetryLogPolicy",
+    "RetryObservability",
+    "RetryProgressCallback",
+    "RetryProgressEvent",
+    "RetryProgressStage",
+    "RetryStreamChunk",
     "RateLimitedRequest",
     "RateLimitedRetryExecutor",
     "RateLimitBackoffSettings",

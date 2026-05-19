@@ -19,9 +19,13 @@ from essential_rate_limiter import (
     NoOpRetryMetrics,
     RateLimitedRequest,
     RateLimitedRetryExecutor,
+    RetryLogPolicy,
     RetryDecision,
     RetryExhaustedError,
     RetryPolicy,
+    RetryProgressEvent,
+    RetryProgressStage,
+    RetryStreamChunk,
     StreamInterruptedError,
     UserVisibleError,
     default_exception_classifier,
@@ -1004,6 +1008,149 @@ async def test_execute_stream_retries_before_first_chunk() -> None:
 
     assert chunks == ["a", "b"]
     assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_execute_stream_logs_retry_events_before_first_chunk(caplog: pytest.LogCaptureFixture) -> None:
+    limiter = _LimiterStub(leases=[_LeaseStub(waited_seconds=0.2), _LeaseStub(waited_seconds=0.1)])
+    executor = RateLimitedRetryExecutor(
+        limiter,
+        retry_policy=RetryPolicy(
+            max_attempts=2,
+            initial_backoff_seconds=1.25,
+            jitter_ratio=0.0,
+        ),
+        log_policy=RetryLogPolicy.verbose(),
+    )
+    caplog.set_level(logging.INFO, logger="essential_rate_limiter.retry")
+    calls = 0
+
+    async def operation(client: object, context: Any) -> AsyncIterator[str]:
+        del client, context
+        nonlocal calls
+        calls += 1
+
+        async def _gen() -> AsyncIterator[str]:
+            if calls == 1:
+                raise ConnectionError("temporary")
+            yield "a"
+
+        return _gen()
+
+    stream = await executor.execute_stream(object(), operation, request=_request())
+    chunks = [chunk async for chunk in stream]
+
+    assert chunks == ["a"]
+    assert calls == 2
+    events = [getattr(record, "event", None) for record in caplog.records]
+    assert "attempt_failed" in events
+    assert "retry_scheduled" in events
+
+
+@pytest.mark.asyncio
+async def test_execute_stream_production_log_policy_suppresses_retry_chatter(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    limiter = _LimiterStub(leases=[_LeaseStub(waited_seconds=0.2), _LeaseStub(waited_seconds=0.1)])
+    executor = RateLimitedRetryExecutor(
+        limiter,
+        retry_policy=RetryPolicy(
+            max_attempts=2,
+            initial_backoff_seconds=1.25,
+            jitter_ratio=0.0,
+        ),
+    )
+    caplog.set_level(logging.INFO, logger="essential_rate_limiter.retry")
+    calls = 0
+
+    async def operation(client: object, context: Any) -> AsyncIterator[str]:
+        del client, context
+        nonlocal calls
+        calls += 1
+
+        async def _gen() -> AsyncIterator[str]:
+            if calls == 1:
+                raise ConnectionError("temporary")
+            yield "a"
+
+        return _gen()
+
+    stream = await executor.execute_stream(object(), operation, request=_request())
+    chunks = [chunk async for chunk in stream]
+
+    assert chunks == ["a"]
+    assert calls == 2
+    events = [getattr(record, "event", None) for record in caplog.records]
+    assert "attempt_failed" not in events
+    assert "retry_scheduled" not in events
+    assert "job_succeeded" not in events
+
+
+@pytest.mark.asyncio
+async def test_execute_stream_events_yield_progress_and_chunks() -> None:
+    limiter = _LimiterStub(leases=[_LeaseStub(waited_seconds=0.2)])
+    executor = RateLimitedRetryExecutor(
+        limiter,
+        retry_policy=RetryPolicy(max_attempts=1, initial_backoff_seconds=0.0),
+    )
+
+    async def operation(client: object, context: Any) -> AsyncIterator[str]:
+        del client, context
+
+        async def _gen() -> AsyncIterator[str]:
+            yield "a"
+            yield "b"
+
+        return _gen()
+
+    stream = await executor.execute_stream_events(object(), operation, request=_request())
+    items = [item async for item in stream]
+
+    chunks = [item.chunk for item in items if isinstance(item, RetryStreamChunk)]
+    stages = [item.stage for item in items if isinstance(item, RetryProgressEvent)]
+
+    assert chunks == ["a", "b"]
+    assert stages == [
+        RetryProgressStage.JOB_STARTED,
+        RetryProgressStage.WAITING_FOR_CAPACITY,
+        RetryProgressStage.ATTEMPT_STARTED,
+        RetryProgressStage.JOB_SUCCEEDED,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_execute_stream_events_yield_retry_progress_before_success() -> None:
+    limiter = _LimiterStub(leases=[_LeaseStub(waited_seconds=0.2), _LeaseStub(waited_seconds=0.1)])
+    executor = RateLimitedRetryExecutor(
+        limiter,
+        retry_policy=RetryPolicy(max_attempts=2, initial_backoff_seconds=1.25, jitter_ratio=0.0),
+    )
+    calls = 0
+
+    async def operation(client: object, context: Any) -> AsyncIterator[str]:
+        del client, context
+        nonlocal calls
+        calls += 1
+
+        async def _gen() -> AsyncIterator[str]:
+            if calls == 1:
+                raise ConnectionError("temporary")
+            yield "a"
+
+        return _gen()
+
+    stream = await executor.execute_stream_events(object(), operation, request=_request())
+    items = [item async for item in stream]
+
+    chunks = [item.chunk for item in items if isinstance(item, RetryStreamChunk)]
+    progress_items = [item for item in items if isinstance(item, RetryProgressEvent)]
+    retry_events = [item for item in progress_items if item.stage == RetryProgressStage.RETRY_SCHEDULED]
+
+    assert chunks == ["a"]
+    assert len(retry_events) == 1
+    assert retry_events[0].reason == "temporary_unavailable"
+    assert retry_events[0].attempt_number == 1
+    assert retry_events[0].retry_delay_seconds == pytest.approx(1.25)
 
 
 @pytest.mark.asyncio
