@@ -1,4 +1,5 @@
 # AGENTS
+Make sure to avoid fallbacks to legacy code and avoid backward compatibility. We are in development and can break things. The code should be clean and straightforward, without unnecessary abstractions or support for old versions. Focus on the current requirements and use modern practices.
 
 This repository keeps its project-local agent skills under `.claude/skills/`.
 
