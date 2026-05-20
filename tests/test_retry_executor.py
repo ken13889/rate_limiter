@@ -17,6 +17,7 @@ from essential_rate_limiter import (
     LokiJsonFormatter,
     ModelLimits,
     NoOpRetryMetrics,
+    QueueEstimate,
     RateLimitedRequest,
     RateLimitedRetryExecutor,
     RetryLogPolicy,
@@ -65,6 +66,7 @@ class _CleanupReleaseLeaseStub(_LeaseStub):
 class _LimiterStub:
     leases: list[_LeaseStub]
     acquire_calls: int = 0
+    estimate_calls: int = 0
     acquire_errors: list[BaseException] = field(default_factory=list)
     job_ids: list[str] = field(default_factory=list)
     retry_to_front_flags: list[bool] = field(default_factory=list)
@@ -72,6 +74,8 @@ class _LimiterStub:
     busy_thresholds: list[float | None] = field(default_factory=list)
     on_acquire: Callable[[], None] | None = None
     acquire_delay_seconds: float = 0.0
+    estimate_eta_seconds: float = 0.0
+    estimate_queue_position: int | None = 1
 
     async def acquire(
         self,
@@ -99,6 +103,24 @@ class _LimiterStub:
         if job_id is not None:
             self.job_ids.append(job_id)
         return self.leases.pop(0)
+
+    async def estimate(
+        self,
+        *,
+        model: str,
+        limits: ModelLimits,
+        estimated_tokens: int,
+        priority: bool = False,
+        busy_threshold_seconds: float | None = None,
+    ) -> QueueEstimate:
+        del model, limits, estimated_tokens, priority, busy_threshold_seconds
+        self.estimate_calls += 1
+        return QueueEstimate(
+            eta_seconds=self.estimate_eta_seconds,
+            queue_position=self.estimate_queue_position,
+            priority_depth=0,
+            standard_depth=0,
+        )
 
 
 @dataclass(slots=True)
@@ -1088,7 +1110,11 @@ async def test_execute_stream_production_log_policy_suppresses_retry_chatter(
 
 @pytest.mark.asyncio
 async def test_execute_stream_events_yield_progress_and_chunks() -> None:
-    limiter = _LimiterStub(leases=[_LeaseStub(waited_seconds=0.2)])
+    limiter = _LimiterStub(
+        leases=[_LeaseStub(waited_seconds=0.2)],
+        estimate_eta_seconds=1.5,
+        estimate_queue_position=3,
+    )
     executor = RateLimitedRetryExecutor(
         limiter,
         retry_policy=RetryPolicy(max_attempts=1, initial_backoff_seconds=0.0),
@@ -1107,7 +1133,9 @@ async def test_execute_stream_events_yield_progress_and_chunks() -> None:
     items = [item async for item in stream]
 
     chunks = [item.chunk for item in items if isinstance(item, RetryStreamChunk)]
-    stages = [item.stage for item in items if isinstance(item, RetryProgressEvent)]
+    progress_items = [item for item in items if isinstance(item, RetryProgressEvent)]
+    stages = [item.stage for item in progress_items]
+    waiting_event = next(item for item in progress_items if item.stage == RetryProgressStage.WAITING_FOR_CAPACITY)
 
     assert chunks == ["a", "b"]
     assert stages == [
@@ -1116,6 +1144,61 @@ async def test_execute_stream_events_yield_progress_and_chunks() -> None:
         RetryProgressStage.ATTEMPT_STARTED,
         RetryProgressStage.JOB_SUCCEEDED,
     ]
+    assert waiting_event.eta_seconds == pytest.approx(1.5)
+    assert waiting_event.queue_position == 3
+
+
+@pytest.mark.asyncio
+async def test_execute_progress_callback_waiting_event_includes_eta() -> None:
+    limiter = _LimiterStub(
+        leases=[_LeaseStub(waited_seconds=0.2)],
+        estimate_eta_seconds=2.75,
+        estimate_queue_position=4,
+    )
+    executor = RateLimitedRetryExecutor(
+        limiter,
+        retry_policy=RetryPolicy(max_attempts=1, initial_backoff_seconds=0.0),
+    )
+    events: list[RetryProgressEvent] = []
+
+    async def operation(client: object, context: Any) -> str:
+        del client, context
+        return "ok"
+
+    result = await executor.execute(
+        object(),
+        operation,
+        request=_request(),
+        progress_callback=events.append,
+    )
+
+    waiting_event = next(item for item in events if item.stage == RetryProgressStage.WAITING_FOR_CAPACITY)
+
+    assert result == "ok"
+    assert waiting_event.eta_seconds == pytest.approx(2.75)
+    assert waiting_event.queue_position == 4
+
+
+@pytest.mark.asyncio
+async def test_execute_without_progress_listener_skips_queue_estimate_lookup() -> None:
+    limiter = _LimiterStub(
+        leases=[_LeaseStub(waited_seconds=0.2)],
+        estimate_eta_seconds=9.0,
+        estimate_queue_position=7,
+    )
+    executor = RateLimitedRetryExecutor(
+        limiter,
+        retry_policy=RetryPolicy(max_attempts=1, initial_backoff_seconds=0.0),
+    )
+
+    async def operation(client: object, context: Any) -> str:
+        del client, context
+        return "ok"
+
+    result = await executor.execute(object(), operation, request=_request())
+
+    assert result == "ok"
+    assert limiter.estimate_calls == 0
 
 
 @pytest.mark.asyncio

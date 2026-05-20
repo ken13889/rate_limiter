@@ -220,14 +220,14 @@ stream = await executor.execute_stream_events(
 
 async for item in stream:
     if isinstance(item, RetryProgressEvent):
-        print(item.stage, item.attempt_number, item.reason)
+        print(item.stage, item.attempt_number, item.reason, item.queue_position, item.eta_seconds)
         continue
 
     if isinstance(item, RetryStreamChunk):
         print(item.chunk)
 ```
 
-`execute_stream_events()` yields a small essential event set intended for UI status updates: job start, waiting for limiter capacity, attempt start, retry scheduling, queue deferral rescheduling, success, and terminal failure.
+`execute_stream_events()` yields a small essential event set intended for UI status updates: job start, waiting for limiter capacity, attempt start, retry scheduling, queue deferral rescheduling, success, and terminal failure. These are transition-based events, not periodic polling. A normal one-attempt success emits four progress events. `waiting_for_capacity` events now include `queue_position` and `eta_seconds` before admission, while later success events keep exposing actual `wait_seconds` after admission.
 
 If the provider fails before the first chunk, the wrapper can retry. If it fails after output has already started, the wrapper raises `StreamInterruptedError` instead of replaying a partially visible response.
 

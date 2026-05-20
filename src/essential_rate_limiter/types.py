@@ -55,9 +55,11 @@ class RetryProgressEvent:
     retryable: bool | None = None
     reason: str | None = None
     retry_delay_seconds: float | None = None
+    queue_position: int | None = None
     wait_seconds: float | None = None
     execution_seconds: float | None = None
     message: str | None = None
+    eta_seconds: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -754,6 +754,9 @@ class RateLimitedRetryExecutor:
             return self._attempt_execution_gate
         return _NOOP_ATTEMPT_EXECUTION_GATE
 
+    def _has_progress_listener(self, progress_callback: RetryProgressCallback | None) -> bool:
+        return self._progress_callback is not None or progress_callback is not None
+
     def _retry_to_front(self, *, reason: str, default_retry_to_front: bool) -> bool:
         if reason == "rate_limited":
             return self._retry_policy.rate_limit_retry_to_front
@@ -840,6 +843,94 @@ class RateLimitedRetryExecutor:
         if isinstance(waited_seconds, (int, float)) and waited_seconds > 0.0:
             return max(0.0, elapsed_seconds - waited_seconds)
         return elapsed_seconds
+
+    @staticmethod
+    def _coerce_eta_seconds(value: Any) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        eta_seconds = float(value)
+        if not math.isfinite(eta_seconds) or eta_seconds < 0.0:
+            return None
+        return eta_seconds
+
+    @staticmethod
+    def _coerce_queue_position(value: Any) -> int | None:
+        if value is None or isinstance(value, bool) or not isinstance(value, int):
+            return None
+        queue_position = int(value)
+        if queue_position <= 0:
+            return None
+        return queue_position
+
+    async def _estimate_queue_status(
+        self,
+        *,
+        request: RateLimitedRequest,
+        retry_to_front: bool,
+        busy_threshold_seconds: float | None,
+    ) -> tuple[float | None, int | None]:
+        if not retry_to_front:
+            estimate_method = getattr(self._limiter, "estimate", None)
+            if callable(estimate_method):
+                try:
+                    estimate = await cast(Callable[..., Awaitable[Any]], estimate_method)(
+                        model=request.model,
+                        limits=request.limits,
+                        estimated_tokens=request.estimated_tokens,
+                        priority=request.priority,
+                        busy_threshold_seconds=busy_threshold_seconds,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    estimate = None
+                eta_seconds = self._coerce_eta_seconds(getattr(estimate, "eta_seconds", None))
+                queue_position = self._coerce_queue_position(
+                    getattr(estimate, "queue_position", None)
+                )
+                if eta_seconds is not None or queue_position is not None:
+                    return eta_seconds, queue_position
+
+        stats_method = getattr(self._limiter, "stats", None)
+        if not callable(stats_method):
+            return None, None
+
+        try:
+            estimate_and_snapshot = await cast(Callable[..., Awaitable[Any]], stats_method)(
+                model=request.model,
+                limits=request.limits,
+                estimated_tokens=request.estimated_tokens,
+                priority=request.priority,
+                retry_to_front=retry_to_front,
+                busy_threshold_seconds=busy_threshold_seconds,
+            )
+        except TypeError:
+            if retry_to_front:
+                return None, None
+            try:
+                estimate_and_snapshot = await cast(Callable[..., Awaitable[Any]], stats_method)(
+                    model=request.model,
+                    limits=request.limits,
+                    estimated_tokens=request.estimated_tokens,
+                    priority=request.priority,
+                    busy_threshold_seconds=busy_threshold_seconds,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return None, None
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None, None
+
+        if not isinstance(estimate_and_snapshot, tuple) or not estimate_and_snapshot:
+            return None, None
+        estimate = estimate_and_snapshot[0]
+        return (
+            self._coerce_eta_seconds(getattr(estimate, "eta_seconds", None)),
+            self._coerce_queue_position(getattr(estimate, "queue_position", None)),
+        )
 
     async def execute(
         self,
@@ -1275,6 +1366,21 @@ class RateLimitedRetryExecutor:
                     last_chunk: ChunkT | None = None
                     lease_finalized = False
                     try:
+                        estimated_wait_seconds = None
+                        estimated_queue_position = None
+                        if self._has_progress_listener(progress_callback):
+                            (
+                                estimated_wait_seconds,
+                                estimated_queue_position,
+                            ) = await self._estimate_queue_status(
+                                request=request,
+                                retry_to_front=retry_to_front,
+                                busy_threshold_seconds=self._busy_threshold_for_retry(
+                                    request=request,
+                                    retry_reason=retry_reason,
+                                    retry_to_front=retry_to_front,
+                                ),
+                            )
                         try:
                             await self._emit_progress(
                                 stage=RetryProgressStage.WAITING_FOR_CAPACITY,
@@ -1286,6 +1392,8 @@ class RateLimitedRetryExecutor:
                                 attempt_number=attempt_number,
                                 max_attempts=self._retry_policy.max_attempts,
                                 limiter_job_id=limiter_job_id,
+                                queue_position=estimated_queue_position,
+                                eta_seconds=estimated_wait_seconds,
                                 progress_callback=progress_callback,
                             )
                             async with self._execution_gate():
@@ -1884,6 +1992,17 @@ class RateLimitedRetryExecutor:
         ):
             lease: LeaseLike | None = None
             try:
+                estimated_wait_seconds = None
+                estimated_queue_position = None
+                if self._has_progress_listener(progress_callback):
+                    (
+                        estimated_wait_seconds,
+                        estimated_queue_position,
+                    ) = await self._estimate_queue_status(
+                        request=request,
+                        retry_to_front=retry_to_front,
+                        busy_threshold_seconds=busy_threshold_seconds,
+                    )
                 await self._emit_progress(
                     stage=RetryProgressStage.WAITING_FOR_CAPACITY,
                     provider=provider,
@@ -1894,6 +2013,8 @@ class RateLimitedRetryExecutor:
                     attempt_number=attempt_number,
                     max_attempts=self._retry_policy.max_attempts,
                     limiter_job_id=limiter_job_id,
+                    queue_position=estimated_queue_position,
+                    eta_seconds=estimated_wait_seconds,
                     progress_callback=progress_callback,
                 )
                 async with self._execution_gate():
@@ -2110,9 +2231,11 @@ class RateLimitedRetryExecutor:
         retryable: bool | None = None,
         reason: str | None = None,
         retry_delay_seconds: float | None = None,
+        queue_position: int | None = None,
         wait_seconds: float | None = None,
         execution_seconds: float | None = None,
         message: str | None = None,
+        eta_seconds: float | None = None,
     ) -> None:
         await self._dispatch_progress_event(
             RetryProgressEvent(
@@ -2128,9 +2251,11 @@ class RateLimitedRetryExecutor:
                 retryable=retryable,
                 reason=reason,
                 retry_delay_seconds=retry_delay_seconds,
+                queue_position=queue_position,
                 wait_seconds=wait_seconds,
                 execution_seconds=execution_seconds,
                 message=message,
+                eta_seconds=eta_seconds,
             ),
             progress_callback=progress_callback,
         )

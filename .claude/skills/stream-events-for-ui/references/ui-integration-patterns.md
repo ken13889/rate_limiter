@@ -10,6 +10,21 @@
 - `job_succeeded`
 - `job_failed`
 
+## Timing fields worth forwarding
+
+- `queue_position` on `waiting_for_capacity` for pre-run queue placement
+- `eta_seconds` on `waiting_for_capacity` for pre-run queue ETA
+- `wait_seconds` on admitted or completed events for actual observed queue wait
+- `retry_delay_seconds` on retry scheduling events for local retry delay visibility
+
+## Event cadence
+
+- one `job_started` per wrapper job
+- one `waiting_for_capacity` and one `attempt_started` per acquire attempt
+- one retry or queue-deferral event per reschedule decision
+- one terminal `job_succeeded` or `job_failed`
+- streamed chunks are yielded separately only when using `execute_stream_events()`
+
 ## Repo anchors
 
 - Progress event types: `src/essential_rate_limiter/types.py`

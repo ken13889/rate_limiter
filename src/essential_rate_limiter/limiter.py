@@ -337,6 +337,7 @@ class DistributedRateLimiter:
         limits: ModelLimits,
         estimated_tokens: int,
         priority: bool = False,
+        retry_to_front: bool = False,
         busy_threshold_seconds: float | None = None,
     ) -> tuple[QueueEstimate, ModelSnapshot]:
         stats_method = getattr(self._backend, "stats", None)
@@ -349,6 +350,7 @@ class DistributedRateLimiter:
                 limits=limits,
                 estimated_tokens=estimated_tokens,
                 priority=priority,
+                retry_to_front=retry_to_front,
                 busy_threshold_seconds=busy_threshold_seconds,
             )
         estimate_task = self.estimate(

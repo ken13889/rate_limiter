@@ -270,8 +270,12 @@ def _format_progress_event(event: RetryProgressEvent) -> str:
         parts.append(f"attempt={event.attempt_number}/{event.max_attempts}")
     if event.reason is not None:
         parts.append(f"reason={event.reason}")
+    if event.queue_position is not None:
+        parts.append(f"queue={event.queue_position}")
     if event.retry_delay_seconds is not None:
         parts.append(f"delay={event.retry_delay_seconds:.2f}s")
+    if event.eta_seconds is not None:
+        parts.append(f"eta={event.eta_seconds:.2f}s")
     if event.wait_seconds is not None:
         parts.append(f"wait={event.wait_seconds:.2f}s")
     if event.message is not None:

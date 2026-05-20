@@ -122,6 +122,8 @@ Each `RetryProgressEvent` includes essential fields such as:
 - `max_attempts`
 - `reason`
 - `retry_delay_seconds`
+- `queue_position`
+- `eta_seconds`
 - `wait_seconds`
 - `message`
 
@@ -328,7 +330,105 @@ executor = RateLimitedRetryExecutor(
 
 This is useful when another component is responsible for forwarding events to WebSockets, Kafka, Redis streams, or a task dashboard.
 
-## 11. Live Local Probe Commands
+## 11. Lowest-Overhead Path With No Progress Surface
+
+Use this when you do not need UI status updates and only care about the final result or provider chunks.
+
+```python
+text = await executor.execute(
+    client,
+    call_provider,
+    request=request,
+)
+
+stream = await executor.execute_stream(
+    client,
+    stream_provider,
+    request=request,
+)
+
+async for chunk in stream:
+    print(chunk)
+```
+
+This is the fast path. Metrics, spans, and log policy still apply, but the executor does not do progress-callback dispatch and does not fetch `queue_position` or `eta_seconds` for waiting events because no progress listener is attached.
+
+## 12. Request-Scoped Status Store With Progress Callback
+
+Use this when your HTTP layer, worker runtime, or task tracker already owns status delivery and just needs the latest state.
+
+```python
+import asyncio
+
+from essential_rate_limiter import RetryProgressEvent, RetryProgressStage
+
+request_state = {
+    "stage": "queued",
+    "queue_position": None,
+    "eta_seconds": None,
+    "wait_seconds": None,
+}
+
+
+def capture_progress(event: RetryProgressEvent) -> None:
+    request_state["stage"] = event.stage.value
+    if event.stage == RetryProgressStage.WAITING_FOR_CAPACITY:
+        request_state["queue_position"] = event.queue_position
+        request_state["eta_seconds"] = event.eta_seconds
+    if event.wait_seconds is not None:
+        request_state["wait_seconds"] = event.wait_seconds
+
+
+task = asyncio.create_task(
+    executor.execute(
+        client,
+        call_provider,
+        request=request,
+        progress_callback=capture_progress,
+    )
+)
+```
+
+This pattern fits request-status polling endpoints, background-job dashboards, or any host that wants to keep the transport and storage outside the library.
+
+## 13. Two-Channel Streaming: Callback For Status, `execute_stream()` For Chunks
+
+Use this when your app already has its own status transport and you want to keep the provider stream chunk-only.
+
+```python
+import asyncio
+
+from essential_rate_limiter import RetryProgressEvent
+
+status_queue: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+
+
+async def publish_progress(event: RetryProgressEvent) -> None:
+    await status_queue.put(
+        {
+            "stage": event.stage.value,
+            "queue_position": event.queue_position,
+            "eta_seconds": event.eta_seconds,
+            "retry_delay_seconds": event.retry_delay_seconds,
+            "wait_seconds": event.wait_seconds,
+        }
+    )
+
+
+stream = await executor.execute_stream(
+    client,
+    stream_provider,
+    request=request,
+    progress_callback=publish_progress,
+)
+
+async for chunk in stream:
+    print(chunk)
+```
+
+Use this when a WebSocket hub, SSE broadcaster, Redis pub/sub bridge, or task bus already exists. Compared with `execute_stream_events()`, this keeps status and provider output on separate channels and avoids the merged async iterator layer.
+
+## 14. Live Local Probe Commands
 
 Use the existing live probe when you want to inspect the behavior end to end with `.env` credentials.
 
@@ -348,11 +448,13 @@ Enable verbose retry logger output in addition to structured progress events:
 python cookbook/live_openai_stream_retry_probe.py --verbose-retry-logs
 ```
 
-## 12. Integration Notes
+## 15. Integration Notes
 
 - `RetryLogPolicy.production()` is the right default for websites and services.
 - `RetryLogPolicy.verbose()` is for temporary debugging only.
+- no callback and no `execute_stream_events()`: lowest communication overhead.
 - `execute_stream()` is chunk-only.
+- `execute_stream()` plus `progress_callback`: best when your host already owns status transport.
 - `execute_stream_events()` is the simplest single-channel API for UI integration.
 - `RetryObservability.progress_callback` is the simplest push-style API for request handlers and background workers.
 - This library does not ship a direct OpenMeter adapter. If your platform already uses OpenMeter, Prometheus, Tempo, Loki, Alloy, or a custom observability layer, wire those existing services into `RetryObservability` from the host app.

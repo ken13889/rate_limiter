@@ -16,7 +16,7 @@ description: 'Use execute_stream_events(), RetryProgressEvent, RetryStreamChunk,
 1. Decide between push-style callback and pull-style async iteration.
 2. Use `execute_stream()` only if chunk-only output is enough.
 3. Use `execute_stream_events()` when both backend progress and chunks must share a transport.
-4. Forward only essential progress stages to the UI.
+4. Forward only essential progress stages and queue fields such as `queue_position`, `eta_seconds`, and `wait_seconds` to the UI.
 5. Close the stream early with `aclose()` when the client disconnects.
 
 ## References

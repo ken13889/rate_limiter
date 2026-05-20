@@ -4913,14 +4913,16 @@ class RedisBackend:
         limits: ModelLimits,
         estimated_tokens: int,
         priority: bool,
+        retry_to_front: bool,
         snapshot: ModelSnapshot,
         state: dict[str, Any],
     ) -> QueueEstimate:
         priority_depth = snapshot.priority_depth
         standard_depth = snapshot.standard_depth
-        queue_position = priority_depth + 1
-        if not priority:
-            queue_position = priority_depth + standard_depth + 1
+        if priority:
+            queue_position = 1 if retry_to_front else priority_depth + 1
+        else:
+            queue_position = priority_depth + 1 if retry_to_front else priority_depth + standard_depth + 1
 
         queue_ahead = max(0, queue_position - 1)
 
@@ -5379,6 +5381,7 @@ class RedisBackend:
         limits: ModelLimits,
         estimated_tokens: int,
         priority: bool,
+        retry_to_front: bool = False,
         busy_threshold_seconds: float | None = None,
     ) -> tuple[QueueEstimate, ModelSnapshot]:
         if not model.strip():
@@ -5406,6 +5409,7 @@ class RedisBackend:
                 limits=limits,
                 estimated_tokens=estimated_tokens,
                 priority=priority,
+                retry_to_front=retry_to_front,
                 snapshot=snapshot,
                 state=state,
             ),
