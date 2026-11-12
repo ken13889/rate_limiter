@@ -2,6 +2,7 @@ from __future__ import annotations
 
 
 class UserVisibleError(Exception):
+    counts_toward_retry_budget: bool
     """Sanitized error safe to show to end users."""
 
     def __init__(

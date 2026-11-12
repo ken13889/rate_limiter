@@ -63,3 +63,6 @@ This project-local skill pack lives under `.claude/skills/` and is designed as t
 - Reference files hold deeper repo anchors and operational notes so `SKILL.md` stays lightweight.
 - If the repository grows new public features later, add new leaf skills instead of widening existing ones.
 
+
+Version 0.2 queue callbacks are covered by `acquire-slot-run`; cumulative admission
+throughput is covered by `poll-model-queue-stats`.

@@ -25,8 +25,7 @@ httpx = pytest.importorskip("httpx")
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 PROMPT_TEMPLATE = (
-    "Reply with exactly one short line in plain text: '{job_id} ok'. "
-    "Do not add anything else."
+    "Reply with exactly one short line in plain text: '{job_id} ok'. Do not add anything else."
 )
 DEFAULT_AGENT_COUNT = 45
 DEFAULT_MAX_OUTPUT_TOKENS = 32
@@ -37,9 +36,7 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS = 60.0
 DEFAULT_SAMPLE_INTERVAL_SECONDS = 0.25
 DEFAULT_REFERER = "https://github.com/KenKAUST/rate_limiter"
 DEFAULT_TITLE = "essential-rate-limiter live test"
-RUN_LIVE_OPENROUTER_LIMITER_TEST = (
-    os.getenv("RUN_LIVE_OPENROUTER_LIMITER_TEST", "").strip() == "1"
-)
+RUN_LIVE_OPENROUTER_LIMITER_TEST = os.getenv("RUN_LIVE_OPENROUTER_LIMITER_TEST", "").strip() == "1"
 ROOT = Path(__file__).resolve().parents[1]
 
 pytestmark = [
@@ -339,7 +336,9 @@ def _safe_json(response: Any) -> Any:
         return {"raw_text": response.text}
 
 
-def _extract_usage(payload: dict[str, Any]) -> tuple[int | None, int | None, int | None, float | None]:
+def _extract_usage(
+    payload: dict[str, Any],
+) -> tuple[int | None, int | None, int | None, float | None]:
     usage = payload.get("usage")
     if not isinstance(usage, dict):
         return None, None, None, None
@@ -892,7 +891,9 @@ def _build_summary(
         for result in successful
         if result.provider_runtime_seconds is not None
     ]
-    total_tokens = [float(result.total_tokens) for result in successful if result.total_tokens is not None]
+    total_tokens = [
+        float(result.total_tokens) for result in successful if result.total_tokens is not None
+    ]
     peak_queue_length = max((sample.queue_length for sample in samples), default=0)
     peak_running_count = max((sample.running_count for sample in samples), default=0)
     peak_provider_inflight = max(
@@ -910,7 +911,9 @@ def _build_summary(
         if result.error_type is not None:
             error_type_counts[result.error_type] = error_type_counts.get(result.error_type, 0) + 1
         if result.provider_name is not None:
-            provider_name_counts[result.provider_name] = provider_name_counts.get(result.provider_name, 0) + 1
+            provider_name_counts[result.provider_name] = (
+                provider_name_counts.get(result.provider_name, 0) + 1
+            )
 
     return {
         "model": config.model,

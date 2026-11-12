@@ -20,3 +20,8 @@
 - Prefer polling stats for UI dashboards; avoid exact `estimate()` in high-frequency loops.
 - Use warning thresholds for queue length and ETA only when they affect visible status or paging.
 - Keep polling intervals aligned with UX needs, not with curiosity.
+
+
+## Version 0.2
+
+`ModelSnapshot.admitted_total` is cumulative across idle expiry. Compare two snapshots for throughput. Counters reset only when the namespace is deleted.

@@ -20,6 +20,7 @@ from typing import Any
 
 import pytest
 
+import essential_rate_limiter.retry as retry_executor_module
 from essential_rate_limiter import (
     AdaptivePolicySettings,
     CompletionFeedback,
@@ -34,7 +35,6 @@ from essential_rate_limiter import (
     default_exception_classifier,
     default_result_feedback,
 )
-import essential_rate_limiter.retry as retry_executor_module
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT_ROOT = ROOT / "cookbook" / "artifacts" / "live_openai_google_retry_variants"
@@ -71,7 +71,8 @@ pytestmark = [
     pytest.mark.skipif(
         not RUN_LIVE_OPENAI_GOOGLE_RETRY_VARIANTS_TEST,
         reason=(
-            "Set RUN_LIVE_OPENAI_GOOGLE_RETRY_VARIANTS_TEST=1 to run this billed live OpenAI+Google retry test."
+            "Set RUN_LIVE_OPENAI_GOOGLE_RETRY_VARIANTS_TEST=1 to run this"
+            " billed live OpenAI+Google retry test."
         ),
     ),
 ]
@@ -389,9 +390,15 @@ def _openai_success_fields(payload: Any) -> tuple[int | None, int | None, int | 
     output_tokens = None
     total_tokens = None
     if isinstance(usage, dict):
-        input_tokens = usage.get("input_tokens") if isinstance(usage.get("input_tokens"), int) else None
-        output_tokens = usage.get("output_tokens") if isinstance(usage.get("output_tokens"), int) else None
-        total_tokens = usage.get("total_tokens") if isinstance(usage.get("total_tokens"), int) else None
+        input_tokens = (
+            usage.get("input_tokens") if isinstance(usage.get("input_tokens"), int) else None
+        )
+        output_tokens = (
+            usage.get("output_tokens") if isinstance(usage.get("output_tokens"), int) else None
+        )
+        total_tokens = (
+            usage.get("total_tokens") if isinstance(usage.get("total_tokens"), int) else None
+        )
         if total_tokens is None and input_tokens is not None and output_tokens is not None:
             total_tokens = input_tokens + output_tokens
 
@@ -444,13 +451,23 @@ def _gemini_success_fields(payload: Any) -> tuple[int | None, int | None, int | 
     output_tokens = None
     total_tokens = None
     if isinstance(usage, dict):
-        input_tokens = usage.get("promptTokenCount") if isinstance(usage.get("promptTokenCount"), int) else None
+        input_tokens = (
+            usage.get("promptTokenCount")
+            if isinstance(usage.get("promptTokenCount"), int)
+            else None
+        )
         if input_tokens is None and isinstance(usage.get("prompt_token_count"), int):
             input_tokens = usage.get("prompt_token_count")
-        output_tokens = usage.get("candidatesTokenCount") if isinstance(usage.get("candidatesTokenCount"), int) else None
+        output_tokens = (
+            usage.get("candidatesTokenCount")
+            if isinstance(usage.get("candidatesTokenCount"), int)
+            else None
+        )
         if output_tokens is None and isinstance(usage.get("candidates_token_count"), int):
             output_tokens = usage.get("candidates_token_count")
-        total_tokens = usage.get("totalTokenCount") if isinstance(usage.get("totalTokenCount"), int) else None
+        total_tokens = (
+            usage.get("totalTokenCount") if isinstance(usage.get("totalTokenCount"), int) else None
+        )
         if total_tokens is None and isinstance(usage.get("total_token_count"), int):
             total_tokens = usage.get("total_token_count")
         if total_tokens is None and input_tokens is not None and output_tokens is not None:
@@ -519,7 +536,9 @@ async def _best_effort_close(resource: Any) -> None:
         return
 
 
-def _result_feedback(result: dict[str, Any], context: Any, elapsed_seconds: float) -> CompletionFeedback:
+def _result_feedback(
+    result: dict[str, Any], context: Any, elapsed_seconds: float
+) -> CompletionFeedback:
     provider_elapsed_seconds = result.get("provider_elapsed_seconds")
     effective_elapsed_seconds = (
         elapsed_seconds
@@ -555,9 +574,15 @@ def _build_run_config(dotenv: Mapping[str, str]) -> RunConfig:
     if google_api_key is None:
         pytest.fail("GOOGLE_API_KEY was not found in .env or the environment")
 
-    raw_openai_model = _env_text(dotenv, "OPENAI_MODEL", "OPENAI_DEFAULT_MODEL", default="gpt-5-nano")
-    raw_google_model = _env_text(dotenv, "GOOGLE_MODEL", "GOOGLE_DEFAULT_MODEL", default="gemini-2.5-flash-lite")
-    redis_url = _env_text(dotenv, "TEST_REDIS_URL", "REDIS_URL", default="redis://127.0.0.1:6379/15")
+    raw_openai_model = _env_text(
+        dotenv, "OPENAI_MODEL", "OPENAI_DEFAULT_MODEL", default="gpt-5-nano"
+    )
+    raw_google_model = _env_text(
+        dotenv, "GOOGLE_MODEL", "GOOGLE_DEFAULT_MODEL", default="gemini-2.5-flash-lite"
+    )
+    redis_url = _env_text(
+        dotenv, "TEST_REDIS_URL", "REDIS_URL", default="redis://127.0.0.1:6379/15"
+    )
 
     if raw_openai_model is None or raw_google_model is None or redis_url is None:
         pytest.fail("Required live test configuration is missing from .env or the environment")
@@ -617,9 +642,15 @@ def _build_run_config(dotenv: Mapping[str, str]) -> RunConfig:
         "LIVE_OPENAI_GOOGLE_RETRY_VARIANTS_INITIAL_BACKOFF_SECONDS",
         default=DEFAULT_INITIAL_BACKOFF_SECONDS,
     )
-    fixed_rpm = _env_float(dotenv, "LIVE_OPENAI_GOOGLE_RETRY_VARIANTS_FIXED_RPM", default=DEFAULT_FIXED_RPM)
-    fixed_tpm = _env_float(dotenv, "LIVE_OPENAI_GOOGLE_RETRY_VARIANTS_FIXED_TPM", default=DEFAULT_FIXED_TPM)
-    fixed_rpd = _env_int(dotenv, "LIVE_OPENAI_GOOGLE_RETRY_VARIANTS_FIXED_RPD", default=DEFAULT_FIXED_RPD)
+    fixed_rpm = _env_float(
+        dotenv, "LIVE_OPENAI_GOOGLE_RETRY_VARIANTS_FIXED_RPM", default=DEFAULT_FIXED_RPM
+    )
+    fixed_tpm = _env_float(
+        dotenv, "LIVE_OPENAI_GOOGLE_RETRY_VARIANTS_FIXED_TPM", default=DEFAULT_FIXED_TPM
+    )
+    fixed_rpd = _env_int(
+        dotenv, "LIVE_OPENAI_GOOGLE_RETRY_VARIANTS_FIXED_RPD", default=DEFAULT_FIXED_RPD
+    )
     adaptive_initial_rpm = _env_float(
         dotenv,
         "LIVE_OPENAI_GOOGLE_RETRY_VARIANTS_ADAPTIVE_INITIAL_RPM",
@@ -738,8 +769,12 @@ def _status_snapshot(
     total_completed = len(agent_results_view)
     provider_status: dict[str, Any] = {}
     for provider in (config.openai, config.google):
-        provider_attempts = [record for record in attempt_records_view if record.provider == provider.name]
-        provider_results = [result for result in agent_results_view if result.provider == provider.name]
+        provider_attempts = [
+            record for record in attempt_records_view if record.provider == provider.name
+        ]
+        provider_results = [
+            result for result in agent_results_view if result.provider == provider.name
+        ]
         jobs_without_attempts = sum(1 for result in provider_results if result.attempts == 0)
         provider_status[provider.name] = {
             "requests_total": provider.request_count,
@@ -749,7 +784,9 @@ def _status_snapshot(
             "request_failures": sum(1 for result in provider_results if not result.ok),
             "jobs_without_attempts": jobs_without_attempts,
             "attempts_recorded": len(provider_attempts),
-            "rate_limited_attempts": sum(1 for record in provider_attempts if record.status_code == 429),
+            "rate_limited_attempts": sum(
+                1 for record in provider_attempts if record.status_code == 429
+            ),
             "retry_hint_attempts": sum(
                 1 for record in provider_attempts if record.retry_after_seconds is not None
             ),
@@ -804,7 +841,9 @@ async def _status_sampler(
         provider_snapshots: dict[str, dict[str, Any] | None] = {}
         for provider in (config.openai, config.google):
             try:
-                provider_snapshots[provider.name] = asdict(await limiter.snapshot(model=provider.model))
+                provider_snapshots[provider.name] = asdict(
+                    await limiter.snapshot(model=provider.model)
+                )
             except Exception as exc:
                 provider_snapshots[provider.name] = {"snapshot_error": type(exc).__name__}
 
@@ -968,7 +1007,9 @@ async def _run_scenario(
                     duration_seconds=duration_seconds,
                     status_code=_exception_status_code(exc),
                     ok=False,
-                    retry_after_seconds=retry_executor_module._extract_rate_limit_retry_after_seconds(exc),
+                    retry_after_seconds=retry_executor_module._extract_rate_limit_retry_after_seconds(
+                        exc
+                    ),
                     success_wait_hint_seconds=None,
                     response_headers=headers,
                     interesting_headers=_interesting_headers(headers),
@@ -1052,7 +1093,9 @@ async def _run_scenario(
                     duration_seconds=duration_seconds,
                     status_code=_exception_status_code(exc),
                     ok=False,
-                    retry_after_seconds=retry_executor_module._extract_rate_limit_retry_after_seconds(exc),
+                    retry_after_seconds=retry_executor_module._extract_rate_limit_retry_after_seconds(
+                        exc
+                    ),
                     success_wait_hint_seconds=None,
                     response_headers=headers,
                     interesting_headers=_interesting_headers(headers),
@@ -1073,7 +1116,9 @@ async def _run_scenario(
         config.google.name: google_operation,
     }
 
-    async def run_agent(provider: ProviderConfig, agent_index: int, start_event: asyncio.Event) -> AgentResult:
+    async def run_agent(
+        provider: ProviderConfig, agent_index: int, start_event: asyncio.Event
+    ) -> AgentResult:
         base_job_id = f"{provider.name}-agent-{agent_index:04d}"
         request = RateLimitedRequest(
             provider_name=provider.provider_name,
@@ -1095,7 +1140,11 @@ async def _run_scenario(
                 result_feedback=_result_feedback,
             )
             attempts = max(
-                (record.attempt_number for record in attempt_records if record.base_job_id == base_job_id),
+                (
+                    record.attempt_number
+                    for record in attempt_records
+                    if record.base_job_id == base_job_id
+                ),
                 default=0,
             )
             return AgentResult(
@@ -1113,7 +1162,11 @@ async def _run_scenario(
             )
         except asyncio.CancelledError:
             attempts = max(
-                (record.attempt_number for record in attempt_records if record.base_job_id == base_job_id),
+                (
+                    record.attempt_number
+                    for record in attempt_records
+                    if record.base_job_id == base_job_id
+                ),
                 default=0,
             )
             return AgentResult(
@@ -1127,11 +1180,17 @@ async def _run_scenario(
                 final_total_tokens=None,
                 final_wait_hint_seconds=None,
                 error_type="ScenarioTimeout",
-                error_message=f"Cancelled after {scenario.wall_clock_seconds:.1f}s scenario deadline.",
+                error_message=(
+                    f"Cancelled after {scenario.wall_clock_seconds:.1f}s scenario deadline."
+                ),
             )
         except Exception as exc:
             attempts = max(
-                (record.attempt_number for record in attempt_records if record.base_job_id == base_job_id),
+                (
+                    record.attempt_number
+                    for record in attempt_records
+                    if record.base_job_id == base_job_id
+                ),
                 default=0,
             )
             return AgentResult(
@@ -1175,7 +1234,9 @@ async def _run_scenario(
         final_snapshots: dict[str, dict[str, Any] | None] = {}
         for provider in (config.openai, config.google):
             try:
-                final_snapshots[provider.name] = asdict(await limiter.snapshot(model=provider.model))
+                final_snapshots[provider.name] = asdict(
+                    await limiter.snapshot(model=provider.model)
+                )
             except Exception:
                 final_snapshots[provider.name] = None
 
@@ -1191,8 +1252,12 @@ async def _run_scenario(
         }
 
         for provider in (config.openai, config.google):
-            provider_attempts = [record for record in attempt_records if record.provider == provider.name]
-            provider_results = [result for result in agent_results if result.provider == provider.name]
+            provider_attempts = [
+                record for record in attempt_records if record.provider == provider.name
+            ]
+            provider_results = [
+                result for result in agent_results if result.provider == provider.name
+            ]
             jobs_without_attempts = sum(1 for result in provider_results if result.attempts == 0)
             total_tokens = [
                 float(result.final_total_tokens)
@@ -1218,7 +1283,9 @@ async def _run_scenario(
                     if provider_results
                     else 0.0
                 ),
-                "max_attempts_per_job": max((result.attempts for result in provider_results), default=0),
+                "max_attempts_per_job": max(
+                    (result.attempts for result in provider_results), default=0
+                ),
                 "average_wall_clock_seconds": _average(wall_clock_values),
                 "average_total_tokens": _average(total_tokens),
                 "status_code_counts": dict(
@@ -1251,7 +1318,9 @@ async def _run_scenario(
     finally:
         stop_event.set()
         try:
-            await asyncio.wait_for(sampler_task, timeout=max(10.0, config.sample_interval_seconds * 2))
+            await asyncio.wait_for(
+                sampler_task, timeout=max(10.0, config.sample_interval_seconds * 2)
+            )
         except Exception:
             sampler_task.cancel()
         await _best_effort_close(openai_client)
@@ -1340,8 +1409,12 @@ async def test_live_openai_google_retry_variants_fixed_then_adaptive() -> None:
         for scenario_summary in run_summary["scenarios"]:
             assert scenario_summary["providers"][config.openai.name]["total_attempts"] > 0
             assert scenario_summary["providers"][config.google.name]["total_attempts"] > 0
-            assert (config.artifact_root / scenario_summary["scenario"] / "status_latest.json").exists()
-            assert (config.artifact_root / scenario_summary["scenario"] / "status_samples.jsonl").exists()
+            assert (
+                config.artifact_root / scenario_summary["scenario"] / "status_latest.json"
+            ).exists()
+            assert (
+                config.artifact_root / scenario_summary["scenario"] / "status_samples.jsonl"
+            ).exists()
             assert (config.artifact_root / scenario_summary["scenario"] / "summary.json").exists()
     finally:
         await redis_client.aclose()

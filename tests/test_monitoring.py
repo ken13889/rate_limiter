@@ -61,6 +61,7 @@ class _CombinedStatsBackendStub:
         limits: ModelLimits,
         estimated_tokens: int,
         priority: bool,
+        retry_to_front: bool = False,
         busy_threshold_seconds: float | None = None,
     ) -> tuple[QueueEstimate, ModelSnapshot]:
         del limits, estimated_tokens, priority, busy_threshold_seconds

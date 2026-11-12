@@ -13,8 +13,6 @@ from .redis_backend import RedisBackend, RedisLease
 from .retry import _feedback_for_exception
 from .types import (
     CompletionFeedback,
-    CompletionStatus,
-    ErrorClassification,
     ModelQueueEstimate,
     ModelQueueEstimateRequest,
     ModelSnapshot,
@@ -96,6 +94,7 @@ class _Slot:
     busy_threshold_seconds: float | None
     timeout: float | None
     job_id: str | None
+    on_wait: Callable[[QueueEstimate], None] | None = None
     lease: RedisLease | None = None
 
     async def __aenter__(self) -> RedisLease:
@@ -107,6 +106,7 @@ class _Slot:
             busy_threshold_seconds=self.busy_threshold_seconds,
             timeout=self.timeout,
             job_id=self.job_id,
+            on_wait=self.on_wait,
         )
         return self.lease
 
@@ -228,6 +228,7 @@ class DistributedRateLimiter:
         busy_threshold_seconds: float | None = None,
         timeout: float | None = None,
         job_id: str | None = None,
+        on_wait: Callable[[QueueEstimate], None] | None = None,
     ) -> RedisLease:
         return await self._backend.acquire(
             model=model,
@@ -238,6 +239,7 @@ class DistributedRateLimiter:
             busy_threshold_seconds=busy_threshold_seconds,
             timeout=timeout,
             job_id=job_id,
+            on_wait=on_wait,
         )
 
     def slot(
@@ -250,6 +252,7 @@ class DistributedRateLimiter:
         busy_threshold_seconds: float | None = None,
         timeout: float | None = None,
         job_id: str | None = None,
+        on_wait: Callable[[QueueEstimate], None] | None = None,
     ) -> _Slot:
         return _Slot(
             limiter=self,
@@ -260,6 +263,7 @@ class DistributedRateLimiter:
             busy_threshold_seconds=busy_threshold_seconds,
             timeout=timeout,
             job_id=job_id,
+            on_wait=on_wait,
         )
 
     async def run(

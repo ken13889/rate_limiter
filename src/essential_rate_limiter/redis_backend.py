@@ -8,9 +8,10 @@ import math
 import os
 import time
 import uuid
-from urllib.parse import quote, urlsplit, urlunsplit
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from .config import (
     AdaptivePolicySettings,
@@ -393,87 +394,9 @@ local function stored_idle_ttl_ms()
     return idle_ttl_ms
 end
 
-local function decayed_busy_backoff_level(stored_level, last_event_ms, at_ms)
-    if not stored_level or stored_level <= 0 then
-        return 0
-    end
-    if not last_event_ms or last_event_ms <= 0 then
-        return math.max(0, stored_level)
-    end
-    if not backoff_decay_step_ms or backoff_decay_step_ms <= 0 then
-        return math.max(0, stored_level)
-    end
-    if at_ms <= last_event_ms then
-        return math.max(0, stored_level)
-    end
-    return math.max(0, stored_level - ((at_ms - last_event_ms) / backoff_decay_step_ms))
-end
 
-local function busy_backoff_penalty_ms_for_level(level)
-    local normalized_level = math.max(1, level)
-    return math.min(
-        backoff_max_ms,
-        math.max(1, math.ceil(backoff_base_ms * (backoff_multiplier ^ (normalized_level - 1))))
-    )
-end
 
-local function should_increase_busy_backoff(last_event_ms, at_ms)
-    if not backoff_min_increase_interval_ms or backoff_min_increase_interval_ms <= 0 then
-        return true
-    end
-    if not last_event_ms or last_event_ms <= 0 then
-        return true
-    end
-    return (at_ms - last_event_ms) >= backoff_min_increase_interval_ms
-end
 
-local function apply_shared_busy_backoff()
-    if not backoff_enabled then
-        return
-    end
-
-    local existing_request_next_free_ms = tonumber(redis.call("HGET", state_key, "request_next_free_ms")) or 0
-    local stored_level = tonumber(redis.call("HGET", state_key, "busy_backoff_level")) or 0
-    local stored_until_ms = tonumber(redis.call("HGET", state_key, "busy_backoff_until_ms")) or 0
-    local last_event_ms = tonumber(redis.call("HGET", state_key, "busy_backoff_last_event_ms")) or 0
-    local stored_penalty_ms = tonumber(redis.call("HGET", state_key, "busy_backoff_last_penalty_ms")) or 0
-
-    if stored_until_ms > now_ms then
-        redis.call(
-            "HSET",
-            state_key,
-            "request_next_free_ms", math.max(existing_request_next_free_ms, stored_until_ms),
-            "busy_backoff_last_penalty_ms", stored_penalty_ms
-        )
-        return
-    end
-
-    local current_level = decayed_busy_backoff_level(stored_level, last_event_ms, now_ms)
-    local baseline_level = 0
-    if current_level > 0 then
-        baseline_level = math.max(1, current_level)
-    end
-    local next_level = baseline_level
-    local next_last_event_ms = last_event_ms
-    if baseline_level <= 0 then
-        next_level = 1
-        next_last_event_ms = now_ms
-    elseif should_increase_busy_backoff(last_event_ms, now_ms) then
-        next_level = baseline_level + 1
-        next_last_event_ms = now_ms
-    end
-    local penalty_ms = busy_backoff_penalty_ms_for_level(next_level)
-    local busy_until_ms = now_ms + penalty_ms
-    redis.call(
-        "HSET",
-        state_key,
-        "busy_backoff_level", next_level,
-        "busy_backoff_until_ms", busy_until_ms,
-        "busy_backoff_last_event_ms", next_last_event_ms,
-        "busy_backoff_last_penalty_ms", penalty_ms,
-        "request_next_free_ms", math.max(existing_request_next_free_ms, busy_until_ms)
-    )
-end
 
 local function init_state()
     local active_entries = has_active_entries()
@@ -522,14 +445,6 @@ local function init_state()
             redis.call("HSET", state_key, "idle_ttl_ms", effective_idle_ttl_ms)
         end
     end
-    redis.call(
-        "HSET",
-        state_key,
-        "busy_backoff_level", tonumber(redis.call("HGET", state_key, "busy_backoff_level")) or 0,
-        "busy_backoff_until_ms", tonumber(redis.call("HGET", state_key, "busy_backoff_until_ms")) or 0,
-        "busy_backoff_last_event_ms", tonumber(redis.call("HGET", state_key, "busy_backoff_last_event_ms")) or 0,
-        "busy_backoff_last_penalty_ms", tonumber(redis.call("HGET", state_key, "busy_backoff_last_penalty_ms")) or 0
-    )
     return "ok"
 end
 
@@ -794,6 +709,7 @@ if priority_flag == "1" then
 else
     admitted_standard_depth = math.max(0, admitted_standard_depth - 1)
 end
+redis.call("INCR", state_key .. ":admitted_total")
 return { "admitted", math.max(0, now_ms - submitted_at_ms), admitted_priority_depth, admitted_standard_depth, effective_idle_ttl_ms }
 """
 
@@ -1171,7 +1087,8 @@ return {
     request_next_free_ms,
     token_next_free_ms,
     day_next_free_ms,
-    now_ms
+    now_ms,
+    tonumber(redis.call("GET", state_key .. ":admitted_total")) or 0
 }
 """
 
@@ -1482,14 +1399,6 @@ local function init_state()
         )
         ensure_adaptive_fields()
     end
-    redis.call(
-        "HSET",
-        state_key,
-        "busy_backoff_level", tonumber(redis.call("HGET", state_key, "busy_backoff_level")) or 0,
-        "busy_backoff_until_ms", tonumber(redis.call("HGET", state_key, "busy_backoff_until_ms")) or 0,
-        "busy_backoff_last_event_ms", tonumber(redis.call("HGET", state_key, "busy_backoff_last_event_ms")) or 0,
-        "busy_backoff_last_penalty_ms", tonumber(redis.call("HGET", state_key, "busy_backoff_last_penalty_ms")) or 0
-    )
     return "ok"
 end
 
@@ -1659,87 +1568,9 @@ local function advance_effective_rpm()
     return effective_rpm
 end
 
-local function decayed_busy_backoff_level(stored_level, last_event_ms, at_ms)
-    if not stored_level or stored_level <= 0 then
-        return 0
-    end
-    if not last_event_ms or last_event_ms <= 0 then
-        return math.max(0, stored_level)
-    end
-    if not backoff_decay_step_ms or backoff_decay_step_ms <= 0 then
-        return math.max(0, stored_level)
-    end
-    if at_ms <= last_event_ms then
-        return math.max(0, stored_level)
-    end
-    return math.max(0, stored_level - ((at_ms - last_event_ms) / backoff_decay_step_ms))
-end
 
-local function busy_backoff_penalty_ms_for_level(level)
-    local normalized_level = math.max(1, level)
-    return math.min(
-        backoff_max_ms,
-        math.max(1, math.ceil(backoff_base_ms * (backoff_multiplier ^ (normalized_level - 1))))
-    )
-end
 
-local function should_increase_busy_backoff(last_event_ms, at_ms)
-    if not backoff_min_increase_interval_ms or backoff_min_increase_interval_ms <= 0 then
-        return true
-    end
-    if not last_event_ms or last_event_ms <= 0 then
-        return true
-    end
-    return (at_ms - last_event_ms) >= backoff_min_increase_interval_ms
-end
 
-local function apply_shared_busy_backoff()
-    if not backoff_enabled then
-        return
-    end
-
-    local existing_request_next_free_ms = tonumber(redis.call("HGET", state_key, "request_next_free_ms")) or 0
-    local stored_level = tonumber(redis.call("HGET", state_key, "busy_backoff_level")) or 0
-    local stored_until_ms = tonumber(redis.call("HGET", state_key, "busy_backoff_until_ms")) or 0
-    local last_event_ms = tonumber(redis.call("HGET", state_key, "busy_backoff_last_event_ms")) or 0
-    local stored_penalty_ms = tonumber(redis.call("HGET", state_key, "busy_backoff_last_penalty_ms")) or 0
-
-    if stored_until_ms > now_ms then
-        redis.call(
-            "HSET",
-            state_key,
-            "request_next_free_ms", math.max(existing_request_next_free_ms, stored_until_ms),
-            "busy_backoff_last_penalty_ms", stored_penalty_ms
-        )
-        return
-    end
-
-    local current_level = decayed_busy_backoff_level(stored_level, last_event_ms, now_ms)
-    local baseline_level = 0
-    if current_level > 0 then
-        baseline_level = math.max(1, current_level)
-    end
-    local next_level = baseline_level
-    local next_last_event_ms = last_event_ms
-    if baseline_level <= 0 then
-        next_level = 1
-        next_last_event_ms = now_ms
-    elseif should_increase_busy_backoff(last_event_ms, now_ms) then
-        next_level = baseline_level + 1
-        next_last_event_ms = now_ms
-    end
-    local penalty_ms = busy_backoff_penalty_ms_for_level(next_level)
-    local busy_until_ms = now_ms + penalty_ms
-    redis.call(
-        "HSET",
-        state_key,
-        "busy_backoff_level", next_level,
-        "busy_backoff_until_ms", busy_until_ms,
-        "busy_backoff_last_event_ms", next_last_event_ms,
-        "busy_backoff_last_penalty_ms", penalty_ms,
-        "request_next_free_ms", math.max(existing_request_next_free_ms, busy_until_ms)
-    )
-end
 
 local function request_interval_ms()
     return math.max(1, math.ceil(60000 / adaptive_rpm()))
@@ -1956,6 +1787,7 @@ if priority_flag == "1" then
 else
     admitted_standard_depth = math.max(0, admitted_standard_depth - 1)
 end
+redis.call("INCR", state_key .. ":admitted_total")
 return { "admitted", math.max(0, now_ms - submitted_at_ms), admitted_priority_depth, admitted_standard_depth, effective_idle_ttl_ms }
 """
 
@@ -2383,7 +2215,8 @@ return {
     request_next_free_ms,
     token_next_free_ms,
     day_next_free_ms,
-    now_ms
+    now_ms,
+    tonumber(redis.call("GET", state_key .. ":admitted_total")) or 0
 }
 """
 
@@ -3050,6 +2883,9 @@ local expected_model = ARGV[3]
 local job_key = job_prefix .. expected_model .. ":" .. job_id
 local state = redis.call("HGET", job_key, "state")
 if not state then
+    if redis.call("SCARD", job_prefix .. "index:" .. job_id) > 0 then
+        return { "model_mismatch" }
+    end
     return { "missing" }
 end
 
@@ -3091,6 +2927,9 @@ local idle_ttl_ms = tonumber(ARGV[6])
 local job_key = job_prefix .. expected_model .. ":" .. job_id
 local state = redis.call("HGET", job_key, "state")
 if not state then
+    if redis.call("SCARD", job_prefix .. "index:" .. job_id) > 0 then
+        return { "model_mismatch" }
+    end
     return { "missing" }
 end
 
@@ -3164,6 +3003,7 @@ local running_key = KEYS[5]
 local running_expected_key = KEYS[6]
 
 local job_prefix = ARGV[1]
+local model = ARGV[#ARGV]
 local idle_ttl_ms = tonumber(ARGV[2])
 local reaper_batch_size = tonumber(ARGV[3])
 
@@ -3341,7 +3181,8 @@ return {
     running_count,
     request_next_free_ms,
     token_next_free_ms,
-    day_next_free_ms
+    day_next_free_ms,
+    tonumber(redis.call("GET", state_key .. ":admitted_total")) or 0
 }
 """
 
@@ -3355,6 +3196,7 @@ local running_key = KEYS[5]
 local running_expected_key = KEYS[6]
 
 local job_prefix = ARGV[1]
+local model = ARGV[#ARGV]
 local reaper_batch_size = tonumber(ARGV[2])
 local initial_rpm = tonumber(ARGV[3])
 local min_rpm = tonumber(ARGV[4])
@@ -3714,12 +3556,14 @@ return {
     state_values[21] or "",
     state_values[22] or "",
     state_values[23] or "",
+    state_values[24] or "",
     (
         state_exists == 1 and backoff_enabled and rate_limit_backoff_level ~= nil
         and string.format("%.17g", rate_limit_backoff_level)
     ) or "",
     state_exists == 1 and backoff_enabled and rate_limit_backoff_until_ms or "",
-    state_exists == 1 and backoff_enabled and rate_limit_backoff_last_penalty_ms or ""
+    state_exists == 1 and backoff_enabled and rate_limit_backoff_last_penalty_ms or "",
+    tonumber(redis.call("GET", state_key .. ":admitted_total")) or 0
 }
 """
 
@@ -4457,16 +4301,18 @@ class RedisBackend:
     ) -> list[str]:
         effective_feedback = feedback or CompletionFeedback()
         policy = self._adaptive_policy()
-        elapsed_seconds = 0.0 if effective_feedback.elapsed_seconds is None else effective_feedback.elapsed_seconds
+        elapsed_seconds = (
+            0.0
+            if effective_feedback.elapsed_seconds is None
+            else effective_feedback.elapsed_seconds
+        )
         output_tokens = (
             ""
             if effective_feedback.output_tokens is None
             else str(effective_feedback.output_tokens)
         )
         total_tokens = (
-            ""
-            if effective_feedback.total_tokens is None
-            else str(effective_feedback.total_tokens)
+            "" if effective_feedback.total_tokens is None else str(effective_feedback.total_tokens)
         )
         rate_limit_retry_after_seconds = (
             0.0
@@ -4586,21 +4432,25 @@ class RedisBackend:
     ) -> ModelSnapshot:
         now_ms = float(_decode_int(payload[9], context="estimate snapshot now_ms"))
         return ModelSnapshot(
+            admitted_total=_decode_int(payload[10], context="snapshot admitted_total"),
             model=model,
             priority_depth=_decode_int(payload[3], context="estimate snapshot priority_depth"),
             standard_depth=_decode_int(payload[4], context="estimate snapshot standard_depth"),
             running_count=_decode_int(payload[5], context="estimate snapshot running_count"),
             next_request_free_in_seconds=max(
                 0.0,
-                (_decode_int(payload[6], context="estimate snapshot request_next_free_ms") - now_ms) / 1000,
+                (_decode_int(payload[6], context="estimate snapshot request_next_free_ms") - now_ms)
+                / 1000,
             ),
             next_token_free_in_seconds=max(
                 0.0,
-                (_decode_int(payload[7], context="estimate snapshot token_next_free_ms") - now_ms) / 1000,
+                (_decode_int(payload[7], context="estimate snapshot token_next_free_ms") - now_ms)
+                / 1000,
             ),
             next_day_free_in_seconds=max(
                 0.0,
-                (_decode_int(payload[8], context="estimate snapshot day_next_free_ms") - now_ms) / 1000,
+                (_decode_int(payload[8], context="estimate snapshot day_next_free_ms") - now_ms)
+                / 1000,
             ),
         )
 
@@ -4628,6 +4478,7 @@ class RedisBackend:
                     str(self.settings.reaper_batch_size),
                     *self._adaptive_policy_args(),
                     *self._rate_limit_backoff_args(),
+                    model,
                 ],
                 client=self._client,
             )
@@ -4651,9 +4502,7 @@ class RedisBackend:
         request_next_free_ms = float(
             _decode_int(payload[5], context="snapshot request_next_free_ms")
         )
-        token_next_free_ms = float(
-            _decode_int(payload[6], context="snapshot token_next_free_ms")
-        )
+        token_next_free_ms = float(_decode_int(payload[6], context="snapshot token_next_free_ms"))
         day_next_free_ms = float(_decode_int(payload[7], context="snapshot day_next_free_ms"))
         state = self._state_from_snapshot_payload(payload)
         adaptive_cooldown_remaining_seconds = None
@@ -4671,6 +4520,7 @@ class RedisBackend:
                 (float(rate_limit_backoff_until_ms) - now_ms) / 1000,
             )
         return ModelSnapshot(
+            admitted_total=_decode_int(payload[31], context="snapshot admitted_total"),
             model=model,
             priority_depth=priority_depth,
             standard_depth=standard_depth,
@@ -4682,7 +4532,9 @@ class RedisBackend:
             adaptive_effective_rpm=state.get("adaptive_effective_rpm"),
             adaptive_cooldown_remaining_seconds=adaptive_cooldown_remaining_seconds,
             adaptive_window_successes=state.get("adaptive_window_successes"),
-            adaptive_window_constrained_successes=state.get("adaptive_window_constrained_successes"),
+            adaptive_window_constrained_successes=state.get(
+                "adaptive_window_constrained_successes"
+            ),
             adaptive_window_rate_limits=state.get("adaptive_window_rate_limits"),
             adaptive_window_slowdowns=state.get("adaptive_window_slowdowns"),
             adaptive_last_transition_reason=state.get("adaptive_last_transition_reason"),
@@ -4720,6 +4572,7 @@ class RedisBackend:
             _decode_int(payload[9], context="cleanup snapshot day_next_free_ms")
         )
         return ModelSnapshot(
+            admitted_total=_decode_int(payload[10], context="snapshot admitted_total"),
             model=model,
             priority_depth=priority_depth,
             standard_depth=standard_depth,
@@ -4842,6 +4695,7 @@ class RedisBackend:
             per_job_wait_seconds = max(request_interval_seconds, token_interval_seconds)
             return caller_start_seconds + (queue_ahead * per_job_wait_seconds)
 
+        daily_limit = limits.rpd
         day_count = max(0, int(state.get("day_count") or 0))
         day_reset_in_seconds = float(state.get("day_reset_in_seconds") or 0.0)
         day_interval_seconds = 86_400.0
@@ -4852,13 +4706,12 @@ class RedisBackend:
             current_day_reset_in_seconds: float,
         ) -> tuple[float, int, float]:
             while (
-                current_day_reset_in_seconds > 0.0
-                and start_seconds >= current_day_reset_in_seconds
+                current_day_reset_in_seconds > 0.0 and start_seconds >= current_day_reset_in_seconds
             ):
                 current_day_count = 0
                 current_day_reset_in_seconds += day_interval_seconds
 
-            if current_day_count >= limits.rpd:
+            if current_day_count >= daily_limit:
                 start_seconds = max(start_seconds, current_day_reset_in_seconds)
                 while start_seconds >= current_day_reset_in_seconds:
                     current_day_count = 0
@@ -4922,7 +4775,9 @@ class RedisBackend:
         if priority:
             queue_position = 1 if retry_to_front else priority_depth + 1
         else:
-            queue_position = priority_depth + 1 if retry_to_front else priority_depth + standard_depth + 1
+            queue_position = (
+                priority_depth + 1 if retry_to_front else priority_depth + standard_depth + 1
+            )
 
         queue_ahead = max(0, queue_position - 1)
 
@@ -4987,6 +4842,7 @@ class RedisBackend:
         busy_threshold_seconds: float | None,
         timeout: float | None,
         job_id: str | None,
+        on_wait: Callable[[QueueEstimate], None] | None = None,
     ) -> RedisLease:
         if not model.strip():
             raise ValueError("model must be a non-empty string")
@@ -5038,17 +4894,27 @@ class RedisBackend:
                         job_id=effective_job_id,
                         model=model,
                         estimated_tokens=estimated_tokens,
-                        priority=(
-                            QueuePriority.PRIORITY if priority else QueuePriority.STANDARD
-                        ),
-                        waited_seconds=_decode_int(payload[1], context="acquire waited_ms")
-                        / 1000,
+                        priority=(QueuePriority.PRIORITY if priority else QueuePriority.STANDARD),
+                        waited_seconds=_decode_int(payload[1], context="acquire waited_ms") / 1000,
                     ),
                     _idle_ttl_ms=_decode_int(payload[4], context="acquire idle_ttl_ms"),
                 )
                 lease.start_heartbeat()
                 return lease
             if action == "wait":
+                if on_wait is not None:
+                    estimate = QueueEstimate(
+                        eta_seconds=_decode_int(payload[2], context="wait eta_ms") / 1000,
+                        queue_position=_decode_optional_int(payload[3]),
+                        priority_depth=_decode_int(payload[4], context="wait priority_depth"),
+                        standard_depth=_decode_int(payload[5], context="wait standard_depth"),
+                    )
+                    try:
+                        on_wait(estimate)
+                    except Exception as exc:
+                        LOGGER.warning(
+                            "queue_wait_callback_failed", extra={"error_type": type(exc).__name__}
+                        )
                 sleep_seconds = _decode_int(payload[1], context="acquire sleep_ms") / 1000
                 if deadline is not None:
                     sleep_seconds = min(sleep_seconds, max(0.0, deadline - time.monotonic()))
@@ -5113,9 +4979,7 @@ class RedisBackend:
         model: str,
         idle_ttl_ms: int,
     ) -> list[Any]:
-        state_key, priority_key, standard_key, queued_lease_key, running_key = self._keys(
-            model
-        )
+        state_key, priority_key, standard_key, queued_lease_key, running_key = self._keys(model)
         return self._require_list(
             await self._heartbeat_script(
                 keys=[
@@ -5163,7 +5027,7 @@ class RedisBackend:
         job_id: str,
         provided_model: str,
         operation: str,
-    ) -> str | None:
+    ) -> str:
         try:
             models = await self._find_models_for_job(job_id)
         except Exception as exc:
@@ -5173,9 +5037,7 @@ class RedisBackend:
                 provided_model=provided_model,
             ) from exc
         resolved_models = tuple(
-            candidate_model
-            for candidate_model in models
-            if candidate_model != provided_model
+            candidate_model for candidate_model in models if candidate_model != provided_model
         )
         if len(resolved_models) != 1:
             raise JobResolutionError(
@@ -5362,6 +5224,7 @@ class RedisBackend:
                     self._job_prefix,
                     str(idle_ttl_ms),
                     str(self.settings.reaper_batch_size),
+                    model,
                 ],
                 client=self._client,
             )

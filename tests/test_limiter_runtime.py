@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 import pytest
 
@@ -88,8 +90,18 @@ class _BackendStub:
         busy_threshold_seconds: float | None = None,
         timeout: float | None = None,
         job_id: str | None = None,
+        on_wait: Callable[[QueueEstimate], None] | None = None,
     ) -> _LeaseStub:
-        del model, limits, estimated_tokens, priority, retry_to_front, busy_threshold_seconds, timeout, job_id
+        del (
+            model,
+            limits,
+            estimated_tokens,
+            priority,
+            retry_to_front,
+            busy_threshold_seconds,
+            timeout,
+            job_id,
+        )
         return self.lease
 
     async def aclose(self) -> None:
@@ -240,8 +252,17 @@ class _CleanupReleaseFailureBackendStub:
         busy_threshold_seconds: float | None = None,
         timeout: float | None = None,
         job_id: str | None = None,
+        on_wait: Callable[[QueueEstimate], None] | None = None,
     ) -> RedisLease:
-        del model, limits, estimated_tokens, priority, retry_to_front, busy_threshold_seconds, timeout
+        del (
+            model,
+            limits,
+            estimated_tokens,
+            priority,
+            retry_to_front,
+            busy_threshold_seconds,
+            timeout,
+        )
         if self.lease is None:
             self.lease = _lease_for_backend(self, job_id=job_id or "job-1")
         self.lease.start_heartbeat()
@@ -286,8 +307,17 @@ class _CleanupRetryBackendStub:
         busy_threshold_seconds: float | None = None,
         timeout: float | None = None,
         job_id: str | None = None,
+        on_wait: Callable[[QueueEstimate], None] | None = None,
     ) -> RedisLease:
-        del model, limits, estimated_tokens, priority, retry_to_front, busy_threshold_seconds, timeout
+        del (
+            model,
+            limits,
+            estimated_tokens,
+            priority,
+            retry_to_front,
+            busy_threshold_seconds,
+            timeout,
+        )
         if self.lease is None:
             self.lease = _lease_for_backend(self, job_id=job_id or "job-1")
         self.lease.start_heartbeat()
@@ -555,7 +585,7 @@ async def test_run_preserves_provider_retry_after_for_background_cleanup() -> No
 
     class _ResponseStub:
         status_code = 429
-        headers = {"retry-after": "3.5"}
+        headers: ClassVar[dict[str, str]] = {"retry-after": "3.5"}
 
         def json(self) -> dict[str, object]:
             return {"error": {"message": "retry later"}}
@@ -636,12 +666,15 @@ async def test_run_success_prefers_completion_feedback_when_available() -> None:
     async def operation() -> str:
         return "ok"
 
-    assert await limiter.run(
-        model="gpt-5-mini",
-        limits=ModelLimits(rpm=60),
-        estimated_tokens=1,
-        operation=operation,
-    ) == "ok"
+    assert (
+        await limiter.run(
+            model="gpt-5-mini",
+            limits=ModelLimits(rpm=60),
+            estimated_tokens=1,
+            operation=operation,
+        )
+        == "ok"
+    )
     assert lease.complete_calls == [None]
     assert lease.release_started.is_set() is False
 

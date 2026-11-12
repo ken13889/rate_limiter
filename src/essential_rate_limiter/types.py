@@ -7,7 +7,6 @@ from typing import Generic, TypeVar
 
 from .config import ModelLimits
 
-
 ChunkT = TypeVar("ChunkT")
 
 
@@ -198,3 +197,4 @@ class ModelSnapshot:
     rate_limit_backoff_remaining_seconds: float | None = None
     rate_limit_backoff_level: float | None = None
     rate_limit_backoff_last_penalty_seconds: float | None = None
+    admitted_total: int = 0

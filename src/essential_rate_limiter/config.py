@@ -173,14 +173,8 @@ class AdaptivePolicySettings:
                 f"mspt={format(self.default_ms_per_token, '.17g')}",
                 f"svcTokens={format(self.default_service_tokens, '.17g')}",
                 f"minSvcMs={_signature_milliseconds(self.min_service_seconds)}",
-                (
-                    "cooldownMs="
-                    f"{_signature_milliseconds(self.cooldown_after_rate_limit_seconds)}"
-                ),
-                (
-                    "upIntervalMs="
-                    f"{_signature_milliseconds(self.increase_interval_seconds)}"
-                ),
+                (f"cooldownMs={_signature_milliseconds(self.cooldown_after_rate_limit_seconds)}"),
+                (f"upIntervalMs={_signature_milliseconds(self.increase_interval_seconds)}"),
                 f"upFactor={format(self.increase_factor_per_window, '.17g')}",
                 f"minWins={self.min_successes_per_window}",
                 f"minTokens={self.min_window_tokens}",
@@ -193,10 +187,7 @@ class AdaptivePolicySettings:
                 ),
                 f"fastEwma={format(self.fast_ms_per_token_ewma_weight, '.17g')}",
                 f"slowEwma={format(self.slow_ms_per_token_ewma_weight, '.17g')}",
-                (
-                    "maxUpFrac="
-                    f"{format(self.max_upward_step_fraction_per_interval, '.17g')}"
-                ),
+                (f"maxUpFrac={format(self.max_upward_step_fraction_per_interval, '.17g')}"),
                 f"minUpStep={format(self.min_upward_step_rpm, '.17g')}",
             ]
         )
@@ -316,9 +307,7 @@ class RedisLimiterSettings:
         if self.running_lease_seconds <= self.heartbeat_interval_seconds:
             raise ValueError("running_lease_seconds must be > heartbeat_interval_seconds")
         if self.running_lease_seconds < self.heartbeat_interval_seconds * 3:
-            raise ValueError(
-                "running_lease_seconds must be at least 3x heartbeat_interval_seconds"
-            )
+            raise ValueError("running_lease_seconds must be at least 3x heartbeat_interval_seconds")
         if self.reaper_batch_size <= 0:
             raise ValueError("reaper_batch_size must be > 0")
         if not isinstance(self.adaptive_policy, AdaptivePolicySettings):

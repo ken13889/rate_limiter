@@ -4,9 +4,9 @@ import json
 import logging
 import time
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, ClassVar, Protocol
 
 from .types import RetryProgressEvent
 
@@ -262,9 +262,7 @@ class PrometheusRetryMetrics:
         wait_seconds: float | None,
     ) -> None:
         self._attempts_finished.labels(provider, model, operation, outcome).inc()
-        self._attempt_duration.labels(provider, model, operation, outcome).observe(
-            duration_seconds
-        )
+        self._attempt_duration.labels(provider, model, operation, outcome).observe(duration_seconds)
         if wait_seconds is not None:
             self._wait_duration.labels(provider, model, operation).observe(wait_seconds)
 
@@ -284,7 +282,7 @@ class PrometheusRetryMetrics:
 class LokiJsonFormatter(logging.Formatter):
     """JSON formatter suitable for Loki or Alloy log shipping."""
 
-    RESERVED = {
+    RESERVED: ClassVar[set[str]] = {
         "args",
         "asctime",
         "created",
@@ -326,7 +324,7 @@ class LokiJsonFormatter(logging.Formatter):
 
 
 class SpanRecorder(Protocol):
-    def span(self, name: str, *, attributes: Mapping[str, Any]) -> Iterator[None]: ...
+    def span(self, name: str, *, attributes: Mapping[str, Any]) -> AbstractContextManager[None]: ...
 
 
 class NoOpSpanRecorder:
@@ -343,9 +341,7 @@ class TempoSpanRecorder:
         try:
             from opentelemetry import trace
         except Exception as exc:  # pragma: no cover - depends on optional dependency
-            raise RuntimeError(
-                "opentelemetry-api is required to use TempoSpanRecorder"
-            ) from exc
+            raise RuntimeError("opentelemetry-api is required to use TempoSpanRecorder") from exc
         self._tracer = trace.get_tracer(tracer_name)
 
     @contextmanager

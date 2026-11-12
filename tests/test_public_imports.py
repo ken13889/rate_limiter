@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from essential_rate_limiter import (
     CompletionFeedback,
-    ErrorClassification,
     CompletionStatus,
     DistributedRateLimiter,
+    ErrorClassification,
     JobResolutionError,
     LokiJsonFormatter,
     ModelBusyError,
@@ -12,17 +12,17 @@ from essential_rate_limiter import (
     NoOpRetryMetrics,
     NoOpSpanRecorder,
     PrometheusRetryMetrics,
+    RateLimitBackoffSettings,
     RateLimitedRequest,
     RateLimitedRetryExecutor,
+    RedisLimiterSettings,
+    RetryExhaustedError,
     RetryLogPolicy,
     RetryObservability,
+    RetryPolicy,
     RetryProgressCallback,
     RetryProgressEvent,
     RetryProgressStage,
-    RateLimitBackoffSettings,
-    RetryExhaustedError,
-    RetryPolicy,
-    RedisLimiterSettings,
     RetryStreamChunk,
     StreamInterruptedError,
     TempoSpanRecorder,
@@ -79,4 +79,3 @@ def test_retry_surface_is_available_from_main_package() -> None:
     assert default_exception_feedback.__name__ == "default_exception_feedback"
     assert default_result_feedback.__name__ == "default_result_feedback"
     assert maybe_tempo_span_recorder.__name__ == "maybe_tempo_span_recorder"
-

@@ -44,8 +44,8 @@ from .retry_observability import (
 )
 from .types import (
     CompletionFeedback,
-    ErrorClassification,
     CompletionStatus,
+    ErrorClassification,
     LeaseInfo,
     ModelQueueEstimate,
     ModelQueueEstimateRequest,
@@ -64,7 +64,7 @@ from .types import (
 try:
     __version__ = version("essential-rate-limiter")
 except PackageNotFoundError:
-    __version__ = "0.1.0"
+    __version__ = "0.2.0"
 
 __all__ = [
     "AcquireTimeoutError",
@@ -72,12 +72,12 @@ __all__ = [
     "AttemptContext",
     "CleanupFailureError",
     "CompletionFeedback",
-    "ErrorClassification",
     "CompletionStatus",
     "ConfigurationMismatchError",
     "CoordinationStateLostError",
     "DistributedRateLimiter",
     "DuplicateJobError",
+    "ErrorClassification",
     "JobResolutionError",
     "LeaseInfo",
     "LeaseLostError",
@@ -93,24 +93,24 @@ __all__ = [
     "ModelSnapshot",
     "NoOpRetryMetrics",
     "NoOpSpanRecorder",
+    "PrometheusRetryMetrics",
     "QueueEstimate",
     "QueuePriority",
     "QueueWarningKind",
-    "PrometheusRetryMetrics",
+    "RateLimitBackoffSettings",
+    "RateLimitedRequest",
+    "RateLimitedRetryExecutor",
+    "RateLimiterError",
+    "RedisLimiterSettings",
+    "RetryDecision",
+    "RetryExhaustedError",
     "RetryLogPolicy",
     "RetryObservability",
+    "RetryPolicy",
     "RetryProgressCallback",
     "RetryProgressEvent",
     "RetryProgressStage",
     "RetryStreamChunk",
-    "RateLimitedRequest",
-    "RateLimitedRetryExecutor",
-    "RateLimitBackoffSettings",
-    "RateLimiterError",
-    "RetryDecision",
-    "RetryExhaustedError",
-    "RetryPolicy",
-    "RedisLimiterSettings",
     "StreamInterruptedError",
     "TempoSpanRecorder",
     "UserVisibleError",

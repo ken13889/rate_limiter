@@ -20,9 +20,9 @@ from essential_rate_limiter import (
     QueueEstimate,
     RateLimitedRequest,
     RateLimitedRetryExecutor,
-    RetryLogPolicy,
     RetryDecision,
     RetryExhaustedError,
+    RetryLogPolicy,
     RetryPolicy,
     RetryProgressEvent,
     RetryProgressStage,
@@ -266,10 +266,7 @@ def test_default_exception_feedback_extracts_retry_after_from_headers() -> None:
 
 
 def test_default_exception_feedback_extracts_retry_after_from_gemini_body() -> None:
-    message = (
-        "Quota exceeded for model gemini-2.5-flash-lite. "
-        "Please retry in 37.417030519s."
-    )
+    message = "Quota exceeded for model gemini-2.5-flash-lite. Please retry in 37.417030519s."
     response = _ResponseStub(
         status_code=429,
         payload={
@@ -407,7 +404,9 @@ async def test_execute_result_feedback_excludes_queue_wait() -> None:
         del client, context
         return {"ok": "ok"}
 
-    def result_feedback(result: dict[str, str], context: Any, elapsed_seconds: float) -> CompletionFeedback:
+    def result_feedback(
+        result: dict[str, str], context: Any, elapsed_seconds: float
+    ) -> CompletionFeedback:
         del result, context
         return CompletionFeedback(elapsed_seconds=elapsed_seconds)
 
@@ -749,7 +748,7 @@ async def test_execute_attaches_provider_retry_after_to_rate_limited_feedback() 
 
 
 @pytest.mark.asyncio
-async def test_execute_rate_limited_retry_releases_attempt_execution_gate_and_requeues_to_front() -> None:
+async def test_rate_limit_retry_releases_gate_and_requeues_front() -> None:
     first_lease = _LeaseStub(waited_seconds=0.1)
     second_lease = _LeaseStub(waited_seconds=0.2)
     execution_gate = _AttemptExecutionGateStub()
@@ -795,7 +794,11 @@ async def test_execute_rate_limited_retry_releases_attempt_execution_gate_and_re
 
 @pytest.mark.asyncio
 async def test_execute_rate_limited_retry_caps_front_requeues() -> None:
-    leases = [_LeaseStub(waited_seconds=0.1), _LeaseStub(waited_seconds=0.2), _LeaseStub(waited_seconds=0.3)]
+    leases = [
+        _LeaseStub(waited_seconds=0.1),
+        _LeaseStub(waited_seconds=0.2),
+        _LeaseStub(waited_seconds=0.3),
+    ]
     limiter = _LimiterStub(leases=leases)
     executor = RateLimitedRetryExecutor(
         limiter,
@@ -1033,7 +1036,9 @@ async def test_execute_stream_retries_before_first_chunk() -> None:
 
 
 @pytest.mark.asyncio
-async def test_execute_stream_logs_retry_events_before_first_chunk(caplog: pytest.LogCaptureFixture) -> None:
+async def test_execute_stream_logs_retry_events_before_first_chunk(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     limiter = _LimiterStub(leases=[_LeaseStub(waited_seconds=0.2), _LeaseStub(waited_seconds=0.1)])
     executor = RateLimitedRetryExecutor(
         limiter,
@@ -1135,7 +1140,9 @@ async def test_execute_stream_events_yield_progress_and_chunks() -> None:
     chunks = [item.chunk for item in items if isinstance(item, RetryStreamChunk)]
     progress_items = [item for item in items if isinstance(item, RetryProgressEvent)]
     stages = [item.stage for item in progress_items]
-    waiting_event = next(item for item in progress_items if item.stage == RetryProgressStage.WAITING_FOR_CAPACITY)
+    waiting_event = next(
+        item for item in progress_items if item.stage == RetryProgressStage.WAITING_FOR_CAPACITY
+    )
 
     assert chunks == ["a", "b"]
     assert stages == [
@@ -1172,7 +1179,9 @@ async def test_execute_progress_callback_waiting_event_includes_eta() -> None:
         progress_callback=events.append,
     )
 
-    waiting_event = next(item for item in events if item.stage == RetryProgressStage.WAITING_FOR_CAPACITY)
+    waiting_event = next(
+        item for item in events if item.stage == RetryProgressStage.WAITING_FOR_CAPACITY
+    )
 
     assert result == "ok"
     assert waiting_event.eta_seconds == pytest.approx(2.75)
@@ -1227,7 +1236,9 @@ async def test_execute_stream_events_yield_retry_progress_before_success() -> No
 
     chunks = [item.chunk for item in items if isinstance(item, RetryStreamChunk)]
     progress_items = [item for item in items if isinstance(item, RetryProgressEvent)]
-    retry_events = [item for item in progress_items if item.stage == RetryProgressStage.RETRY_SCHEDULED]
+    retry_events = [
+        item for item in progress_items if item.stage == RetryProgressStage.RETRY_SCHEDULED
+    ]
 
     assert chunks == ["a"]
     assert len(retry_events) == 1
@@ -1254,7 +1265,9 @@ async def test_execute_stream_attaches_result_feedback_from_last_chunk() -> None
 
         return _gen()
 
-    def result_feedback(result: dict[str, int] | None, context: Any, elapsed_seconds: float) -> CompletionFeedback:
+    def result_feedback(
+        result: dict[str, int] | None, context: Any, elapsed_seconds: float
+    ) -> CompletionFeedback:
         del context
         assert result is not None
         return CompletionFeedback(
@@ -1299,7 +1312,9 @@ async def test_execute_stream_result_feedback_excludes_queue_wait() -> None:
 
         return _gen()
 
-    def result_feedback(result: str | None, context: Any, elapsed_seconds: float) -> CompletionFeedback:
+    def result_feedback(
+        result: str | None, context: Any, elapsed_seconds: float
+    ) -> CompletionFeedback:
         del result, context
         return CompletionFeedback(elapsed_seconds=elapsed_seconds)
 

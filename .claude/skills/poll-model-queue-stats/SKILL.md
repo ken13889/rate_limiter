@@ -22,3 +22,10 @@ description: 'Use poll_model_queue_stats(), collect_model_queue_stats(), stats()
 ## References
 
 - [Monitoring surfaces](./references/monitoring-surfaces.md)
+
+## Throughput
+
+`ModelSnapshot.admitted_total` is a monotonic per-model counter incremented inside
+admission Lua. Compute throughput from two samples. Idle state expiry preserves
+it; deleting the namespace resets it. Waiter position updates are also available
+without extra reads through `acquire(..., on_wait=callback)` and `slot`.

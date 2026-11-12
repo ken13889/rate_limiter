@@ -23,3 +23,9 @@ description: 'Choose between DistributedRateLimiter.acquire(), slot(), and run()
 ## References
 
 - [Primitive selection guide](./references/primitive-selection.md)
+
+## Queue wait callbacks
+
+Pass `on_wait: Callable[[QueueEstimate], None]` to `acquire` or `slot` for live ETA,
+position, and lane depths from existing wait polls. Keep callbacks synchronous and
+short. Callback exceptions are logged by type and never interrupt admission.

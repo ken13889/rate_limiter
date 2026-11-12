@@ -20,9 +20,7 @@ pytestmark = [
     pytest.mark.asyncio,
     pytest.mark.skipif(
         not RUN_QUEUE_SCALE_BENCHMARK,
-        reason=(
-            "Set RUN_QUEUE_SCALE_BENCHMARK=1 to run the bounded Redis queue-scale benchmark."
-        ),
+        reason=("Set RUN_QUEUE_SCALE_BENCHMARK=1 to run the bounded Redis queue-scale benchmark."),
     ),
 ]
 

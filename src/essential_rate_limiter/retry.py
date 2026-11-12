@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
 import errno
-from email.utils import parsedate_to_datetime
 import inspect
 import logging
 import math
@@ -13,6 +11,8 @@ import socket
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Generic, Protocol, TypeVar, cast
 
 from .config import ModelLimits
@@ -138,7 +138,9 @@ class RetryPolicy:
     def delay_seconds(self, *, attempt_number: int, rng: random.Random) -> float:
         if attempt_number <= 1:
             return 0.0
-        base_delay = self.initial_backoff_seconds * (self.backoff_multiplier ** (attempt_number - 2))
+        base_delay = self.initial_backoff_seconds * (
+            self.backoff_multiplier ** (attempt_number - 2)
+        )
         capped_delay = min(self.max_backoff_seconds, base_delay)
         return self._jittered_delay_seconds(base_delay=capped_delay, rng=rng)
 
@@ -235,7 +237,9 @@ AsyncOperation = Callable[[ClientT, AttemptContext], ResultT | Awaitable[ResultT
 AsyncStreamOperation = Callable[
     [ClientT, AttemptContext], AsyncIterator[ChunkT] | Awaitable[AsyncIterator[ChunkT]]
 ]
-StreamResultFeedbackFactory = Callable[[ChunkT | None, AttemptContext, float], CompletionFeedback | None]
+StreamResultFeedbackFactory = Callable[
+    [ChunkT | None, AttemptContext, float], CompletionFeedback | None
+]
 
 
 _RETRY_DELAY_VALUE_RE = re.compile(
@@ -243,7 +247,10 @@ _RETRY_DELAY_VALUE_RE = re.compile(
     re.IGNORECASE,
 )
 _RETRY_DELAY_TEXT_RE = re.compile(
-    r"(?:retry|try again|reset)\D+(?P<number>\d+(?:\.\d+)?)\s*(?P<unit>ms|s|sec|secs|second|seconds)?",
+    (
+        "(?:retry|try again|reset)\\D+(?P<number>\\d+(?:\\.\\d+)?)\\s*(?P<"
+        "unit>ms|s|sec|secs|second|seconds)?"
+    ),
     re.IGNORECASE,
 )
 _RETRY_DELAY_KEYS = {"retrydelay", "retry_after", "retryafter", "retry-after"}
@@ -479,7 +486,9 @@ def _extract_retry_after_from_payload(payload: Any) -> float | None:
     candidates: list[float] = []
 
     def visit(value: Any, key_name: str | None = None) -> None:
-        normalized_key = "" if key_name is None else key_name.lower().replace("_", "").replace("-", "")
+        normalized_key = (
+            "" if key_name is None else key_name.lower().replace("_", "").replace("-", "")
+        )
         if isinstance(value, dict):
             for nested_key, nested_value in value.items():
                 visit(nested_value, str(nested_key))
@@ -490,7 +499,11 @@ def _extract_retry_after_from_payload(payload: Any) -> float | None:
             return
         if isinstance(value, str):
             seconds = None
-            if normalized_key in _RETRY_DELAY_KEYS or "retry" in normalized_key or "reset" in normalized_key:
+            if (
+                normalized_key in _RETRY_DELAY_KEYS
+                or "retry" in normalized_key
+                or "reset" in normalized_key
+            ):
                 seconds = _parse_retry_after_seconds(value)
             if seconds is None:
                 seconds = _extract_retry_after_from_text(value)
@@ -624,7 +637,9 @@ def _classify_exception(exc: BaseException) -> RetryDecision:
         return RetryDecision(
             retryable=True,
             user_code="rate_limited",
-            user_message="The provider is rate limiting requests right now. Please try again shortly.",
+            user_message=(
+                "The provider is rate limiting requests right now. Please try again shortly."
+            ),
             completion_status=CompletionStatus.RATE_LIMITED,
             error_classification=ErrorClassification.PROVIDER_OVERLOADED,
             retry_to_front=False,
@@ -691,7 +706,11 @@ def _is_transient_server_error(exc: BaseException) -> bool:
 
 def _is_caller_error(exc: BaseException) -> bool:
     status_code = _http_status_code(exc)
-    if isinstance(status_code, int) and 400 <= status_code < 500 and status_code not in {408, 425, 429}:
+    if (
+        isinstance(status_code, int)
+        and 400 <= status_code < 500
+        and status_code not in {408, 425, 429}
+    ):
         return True
     return isinstance(exc, (ValueError, TypeError))
 
@@ -744,7 +763,9 @@ class RateLimitedRetryExecutor:
         self._span_recorder = (
             span_recorder or observability_bundle.span_recorder or NoOpSpanRecorder()
         )
-        self._log_policy = log_policy or observability_bundle.log_policy or RetryLogPolicy.production()
+        self._log_policy = (
+            log_policy or observability_bundle.log_policy or RetryLogPolicy.production()
+        )
         self._progress_callback = progress_callback or observability_bundle.progress_callback
         self._rng = rng or random.Random()
         self._attempt_execution_gate = attempt_execution_gate
@@ -774,7 +795,10 @@ class RateLimitedRetryExecutor:
     ) -> tuple[bool, int]:
         if reason != "rate_limited" or not requested_retry_to_front:
             return requested_retry_to_front, rate_limit_front_requeues_used
-        if rate_limit_front_requeues_used >= self._retry_policy.rate_limit_retry_to_front_max_requeues:
+        if (
+            rate_limit_front_requeues_used
+            >= self._retry_policy.rate_limit_retry_to_front_max_requeues
+        ):
             return False, rate_limit_front_requeues_used
         return True, rate_limit_front_requeues_used + 1
 
@@ -939,7 +963,7 @@ class RateLimitedRetryExecutor:
         *,
         request: RateLimitedRequest,
         classify_exception: ExceptionClassifier | None = None,
-        result_feedback: ResultFeedbackFactory = default_result_feedback,
+        result_feedback: ResultFeedbackFactory[ResultT] = default_result_feedback,
         exception_feedback: ExceptionFeedbackFactory = default_exception_feedback,
         progress_callback: RetryProgressCallback | None = None,
     ) -> ResultT:
@@ -1071,12 +1095,9 @@ class RateLimitedRetryExecutor:
                             "counts_toward_retry_budget",
                             True,
                         )
-                        if (
-                            not exc.retryable
-                            or (
-                                counts_toward_retry_budget
-                                and attempt_number >= self._retry_policy.max_attempts
-                            )
+                        if not exc.retryable or (
+                            counts_toward_retry_budget
+                            and attempt_number >= self._retry_policy.max_attempts
                         ):
                             self._metrics.job_finished(
                                 provider=provider,
@@ -1116,17 +1137,19 @@ class RateLimitedRetryExecutor:
                                 raise RetryExhaustedError(
                                     code=exc.code,
                                     message=(
-                                        "The request could not be completed after multiple attempts. "
-                                        "Please try again later."
+                                        "The request could not be completed after multipl"
+                                        "e attempts. Please try again later."
                                     ),
                                     retryable=False,
                                 ) from None
                             raise
 
-                        retry_to_front, rate_limit_front_requeues_used = self._bounded_retry_to_front(
-                            reason=exc.code,
-                            requested_retry_to_front=exc.retry_to_front,
-                            rate_limit_front_requeues_used=rate_limit_front_requeues_used,
+                        retry_to_front, rate_limit_front_requeues_used = (
+                            self._bounded_retry_to_front(
+                                reason=exc.code,
+                                requested_retry_to_front=exc.retry_to_front,
+                                rate_limit_front_requeues_used=rate_limit_front_requeues_used,
+                            )
                         )
                         retry_reason = exc.code
                         next_attempt_number = (
@@ -1160,7 +1183,8 @@ class RateLimitedRetryExecutor:
                                 retryable=False,
                                 reason="retry_time_budget_exhausted",
                                 message=(
-                                    "The request could not be completed within the retry time limit."
+                                    "The request could not be completed within the retry time lim"
+                                    "it."
                                 ),
                                 progress_callback=progress_callback,
                             )
@@ -1174,17 +1198,18 @@ class RateLimitedRetryExecutor:
                                 attempt_number=attempt_number,
                                 user_code="retry_time_budget_exhausted",
                                 safe_message=(
-                                    "The request could not be completed within the retry time limit."
+                                    "The request could not be completed within the retry time lim"
+                                    "it."
                                 ),
                             )
                             raise RetryExhaustedError(
                                 code="retry_time_budget_exhausted",
                                 message=(
-                                    "The request could not be completed within the retry time limit. "
-                                    "Please try again later."
+                                    "The request could not be completed within the retry "
+                                    "time limit. Please try again later."
                                 ),
                                 retryable=False,
-                            )
+                            ) from None
                         if counts_toward_retry_budget:
                             self._metrics.retry_scheduled(
                                 provider=provider,
@@ -1263,11 +1288,13 @@ class RateLimitedRetryExecutor:
     async def execute_stream(
         self,
         client: ClientT,
-        operation: Callable[[ClientT, AttemptContext], AsyncIterator[ChunkT] | Awaitable[AsyncIterator[ChunkT]]],
+        operation: Callable[
+            [ClientT, AttemptContext], AsyncIterator[ChunkT] | Awaitable[AsyncIterator[ChunkT]]
+        ],
         *,
         request: RateLimitedRequest,
         classify_exception: ExceptionClassifier | None = None,
-        result_feedback: StreamResultFeedbackFactory | None = default_result_feedback,
+        result_feedback: StreamResultFeedbackFactory[ChunkT] | None = default_result_feedback,
         exception_feedback: ExceptionFeedbackFactory = default_exception_feedback,
         progress_callback: RetryProgressCallback | None = None,
     ) -> AsyncIterator[ChunkT]:
@@ -1452,7 +1479,9 @@ class RateLimitedRetryExecutor:
                                 try:
                                     await self._complete_lease(
                                         lease,
-                                        feedback=exception_feedback(exc, context, elapsed_seconds, decision),
+                                        feedback=exception_feedback(
+                                            exc, context, elapsed_seconds, decision
+                                        ),
                                     )
                                     lease_finalized = True
                                 except asyncio.CancelledError:
@@ -1478,7 +1507,9 @@ class RateLimitedRetryExecutor:
                                         attempt_number=attempt_number,
                                         error_type=type(finalize_exc).__name__,
                                         user_code="internal_finalization_failure",
-                                        safe_message=self._internal_finalization_message(streaming=True),
+                                        safe_message=self._internal_finalization_message(
+                                            streaming=True
+                                        ),
                                         streaming=True,
                                     )
                                     await self._emit_progress(
@@ -1576,17 +1607,10 @@ class RateLimitedRetryExecutor:
                                 lease_acquired=lease is not None,
                                 busy_threshold_seconds=request.busy_threshold_seconds,
                             )
-                            setattr(
-                                user_error,
-                                "counts_toward_retry_budget",
-                                counts_toward_retry_budget,
-                            )
-                            if (
-                                not decision.retryable
-                                or (
-                                    counts_toward_retry_budget
-                                    and attempt_number >= self._retry_policy.max_attempts
-                                )
+                            user_error.counts_toward_retry_budget = counts_toward_retry_budget
+                            if not decision.retryable or (
+                                counts_toward_retry_budget
+                                and attempt_number >= self._retry_policy.max_attempts
                             ):
                                 finish_job("failed")
                                 await self._emit_progress(
@@ -1616,22 +1640,27 @@ class RateLimitedRetryExecutor:
                                     safe_message=decision.user_message,
                                     streaming=True,
                                 )
-                                if decision.retryable and attempt_number >= self._retry_policy.max_attempts:
+                                if (
+                                    decision.retryable
+                                    and attempt_number >= self._retry_policy.max_attempts
+                                ):
                                     if decision.user_code == "model_busy":
                                         raise user_error from None
                                     raise RetryExhaustedError(
                                         code=decision.user_code,
                                         message=(
-                                            "The request could not be completed after multiple attempts. "
-                                            "Please try again later."
+                                            "The request could not be completed after mul"
+                                            "tiple attempts. Please try again later."
                                         ),
                                         retryable=False,
                                     ) from None
                                 raise user_error from None
-                            retry_to_front, rate_limit_front_requeues_used = self._bounded_retry_to_front(
-                                reason=decision.user_code,
-                                requested_retry_to_front=user_error.retry_to_front,
-                                rate_limit_front_requeues_used=rate_limit_front_requeues_used,
+                            retry_to_front, rate_limit_front_requeues_used = (
+                                self._bounded_retry_to_front(
+                                    reason=decision.user_code,
+                                    requested_retry_to_front=user_error.retry_to_front,
+                                    rate_limit_front_requeues_used=rate_limit_front_requeues_used,
+                                )
                             )
                             retry_reason = decision.user_code
                             next_attempt_number = (
@@ -1660,19 +1689,19 @@ class RateLimitedRetryExecutor:
                                     retryable=False,
                                     reason="retry_time_budget_exhausted",
                                     message=(
-                                        "The request could not be completed within the retry time limit. "
-                                        "Please try again later."
+                                        "The request could not be completed within the re"
+                                        "try time limit. Please try again later."
                                     ),
                                     progress_callback=progress_callback,
                                 )
                                 raise RetryExhaustedError(
                                     code="retry_time_budget_exhausted",
                                     message=(
-                                        "The request could not be completed within the retry time limit. "
-                                        "Please try again later."
+                                        "The request could not be completed within the re"
+                                        "try time limit. Please try again later."
                                     ),
                                     retryable=False,
-                                )
+                                ) from None
                             if counts_toward_retry_budget:
                                 self._metrics.retry_scheduled(
                                     provider=provider,
@@ -1876,11 +1905,13 @@ class RateLimitedRetryExecutor:
     async def execute_stream_events(
         self,
         client: ClientT,
-        operation: Callable[[ClientT, AttemptContext], AsyncIterator[ChunkT] | Awaitable[AsyncIterator[ChunkT]]],
+        operation: Callable[
+            [ClientT, AttemptContext], AsyncIterator[ChunkT] | Awaitable[AsyncIterator[ChunkT]]
+        ],
         *,
         request: RateLimitedRequest,
         classify_exception: ExceptionClassifier | None = None,
-        result_feedback: StreamResultFeedbackFactory | None = default_result_feedback,
+        result_feedback: StreamResultFeedbackFactory[ChunkT] | None = default_result_feedback,
         exception_feedback: ExceptionFeedbackFactory = default_exception_feedback,
         progress_callback: RetryProgressCallback | None = None,
     ) -> AsyncIterator[RetryProgressEvent | RetryStreamChunk[ChunkT]]:
@@ -1963,7 +1994,7 @@ class RateLimitedRetryExecutor:
         busy_threshold_seconds: float | None,
         acquire_timeout_seconds: float | None,
         classifier: ExceptionClassifier,
-        result_feedback: ResultFeedbackFactory,
+        result_feedback: ResultFeedbackFactory[ResultT],
         exception_feedback: ExceptionFeedbackFactory,
         progress_callback: RetryProgressCallback | None,
     ) -> SuccessfulAttempt[ResultT]:
@@ -2048,7 +2079,9 @@ class RateLimitedRetryExecutor:
                     )
                     operation_result = operation(client, context)
                     result = (
-                        await operation_result if inspect.isawaitable(operation_result) else operation_result
+                        await operation_result
+                        if inspect.isawaitable(operation_result)
+                        else operation_result
                     )
             except BaseException as exc:
                 if isinstance(exc, asyncio.CancelledError):
@@ -2122,14 +2155,10 @@ class RateLimitedRetryExecutor:
                         default_retry_to_front=decision.retry_to_front,
                     ),
                 )
-                setattr(
-                    user_error,
-                    "counts_toward_retry_budget",
-                    self._counts_toward_retry_budget(
-                        reason=decision.user_code,
-                        lease_acquired=lease is not None,
-                        busy_threshold_seconds=request.busy_threshold_seconds,
-                    ),
+                user_error.counts_toward_retry_budget = self._counts_toward_retry_budget(
+                    reason=decision.user_code,
+                    lease_acquired=lease is not None,
+                    busy_threshold_seconds=request.busy_threshold_seconds,
                 )
                 raise user_error from None
 
@@ -2209,7 +2238,7 @@ class RateLimitedRetryExecutor:
             try:
                 callback_result = callback(event)
                 if inspect.isawaitable(callback_result):
-                    await cast(Awaitable[Any], callback_result)
+                    await callback_result
             except asyncio.CancelledError:
                 raise
             except Exception:

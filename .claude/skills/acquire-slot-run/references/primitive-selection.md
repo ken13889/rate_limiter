@@ -22,3 +22,8 @@ Use this skill to choose the smallest correct limiter surface.
 - `busy_threshold_seconds` is caller-local and should match UX tolerance.
 - `timeout` is not accidentally being used as a retry budget.
 - If the provider exposes actual usage, pass `CompletionFeedback(total_tokens=...)` when possible.
+
+
+## Version 0.2
+
+Use `on_wait` on acquire or slot for ETA, queue position and lane depths from each existing poll. Callback failures never interrupt admission.

@@ -31,9 +31,7 @@ pytestmark = [
     pytest.mark.asyncio,
     pytest.mark.skipif(
         not RUN_LIVE_OPENAI_LIMITER_TEST,
-        reason=(
-            "Set RUN_LIVE_OPENAI_LIMITER_TEST=1 to run this billed live OpenAI limiter test."
-        ),
+        reason=("Set RUN_LIVE_OPENAI_LIMITER_TEST=1 to run this billed live OpenAI limiter test."),
     ),
 ]
 
@@ -529,9 +527,7 @@ def _build_summary(
         if result.provider_runtime_seconds is not None
     ]
     total_tokens = [
-        float(result.total_tokens)
-        for result in successful
-        if result.total_tokens is not None
+        float(result.total_tokens) for result in successful if result.total_tokens is not None
     ]
     peak_queued = max((sample.queued_jobs for sample in samples), default=0)
     peak_running = max((sample.running_jobs for sample in samples), default=0)

@@ -439,3 +439,15 @@ pytest -q tests/test_queue_scale_benchmark.py
 ```
 
 It measures the fixed-limit and adaptive hot paths at the requested queue depth and exits within the configured timeout budget.
+
+
+### Queue wait updates and throughput (0.2)
+
+`acquire(..., on_wait=callback)` and `slot(..., on_wait=callback)` deliver a
+`QueueEstimate` on every existing wait poll, without another Redis round trip.
+The synchronous callback receives ETA, exact position, and lane depths. Exceptions
+are isolated and logged by type; acquisition continues.
+
+`ModelSnapshot.admitted_total` is a cumulative per-model admission counter. It is
+incremented atomically in the admitting Lua path and survives idle state expiry.
+Use differences between snapshots to compute throughput; namespace cleanup resets it.
