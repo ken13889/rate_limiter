@@ -91,8 +91,10 @@ class _BackendStub:
         timeout: float | None = None,
         job_id: str | None = None,
         on_wait: Callable[[QueueEstimate], None] | None = None,
+        tenant: str | None = None,
     ) -> _LeaseStub:
         del (
+            tenant,
             model,
             limits,
             estimated_tokens,
@@ -213,8 +215,9 @@ class _PollingBackendStub:
         estimated_tokens: int,
         priority: bool,
         busy_threshold_seconds: float | None = None,
+        tenant: str | None = None,
     ) -> QueueEstimate:
-        del limits, estimated_tokens, priority, busy_threshold_seconds
+        del limits, estimated_tokens, priority, busy_threshold_seconds, tenant
         self.estimate_calls.append(model)
         estimates = self.estimates_by_model[model]
         index = min(len(self.estimate_calls_for_model(model)) - 1, len(estimates) - 1)
@@ -253,8 +256,10 @@ class _CleanupReleaseFailureBackendStub:
         timeout: float | None = None,
         job_id: str | None = None,
         on_wait: Callable[[QueueEstimate], None] | None = None,
+        tenant: str | None = None,
     ) -> RedisLease:
         del (
+            tenant,
             model,
             limits,
             estimated_tokens,
@@ -308,8 +313,10 @@ class _CleanupRetryBackendStub:
         timeout: float | None = None,
         job_id: str | None = None,
         on_wait: Callable[[QueueEstimate], None] | None = None,
+        tenant: str | None = None,
     ) -> RedisLease:
         del (
+            tenant,
             model,
             limits,
             estimated_tokens,

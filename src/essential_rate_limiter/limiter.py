@@ -95,6 +95,7 @@ class _Slot:
     timeout: float | None
     job_id: str | None
     on_wait: Callable[[QueueEstimate], None] | None = None
+    tenant: str | None = None
     lease: RedisLease | None = None
 
     async def __aenter__(self) -> RedisLease:
@@ -107,6 +108,7 @@ class _Slot:
             timeout=self.timeout,
             job_id=self.job_id,
             on_wait=self.on_wait,
+            tenant=self.tenant,
         )
         return self.lease
 
@@ -229,6 +231,7 @@ class DistributedRateLimiter:
         timeout: float | None = None,
         job_id: str | None = None,
         on_wait: Callable[[QueueEstimate], None] | None = None,
+        tenant: str | None = None,
     ) -> RedisLease:
         return await self._backend.acquire(
             model=model,
@@ -240,6 +243,7 @@ class DistributedRateLimiter:
             timeout=timeout,
             job_id=job_id,
             on_wait=on_wait,
+            tenant=tenant,
         )
 
     def slot(
@@ -253,6 +257,7 @@ class DistributedRateLimiter:
         timeout: float | None = None,
         job_id: str | None = None,
         on_wait: Callable[[QueueEstimate], None] | None = None,
+        tenant: str | None = None,
     ) -> _Slot:
         return _Slot(
             limiter=self,
@@ -264,6 +269,7 @@ class DistributedRateLimiter:
             timeout=timeout,
             job_id=job_id,
             on_wait=on_wait,
+            tenant=tenant,
         )
 
     async def run(
@@ -277,6 +283,7 @@ class DistributedRateLimiter:
         busy_threshold_seconds: float | None = None,
         timeout: float | None = None,
         job_id: str | None = None,
+        tenant: str | None = None,
     ) -> T:
         lease = await self.acquire(
             model=model,
@@ -286,6 +293,7 @@ class DistributedRateLimiter:
             busy_threshold_seconds=busy_threshold_seconds,
             timeout=timeout,
             job_id=job_id,
+            tenant=tenant,
         )
         try:
             result = await operation()
@@ -325,6 +333,7 @@ class DistributedRateLimiter:
         estimated_tokens: int,
         priority: bool = False,
         busy_threshold_seconds: float | None = None,
+        tenant: str | None = None,
     ) -> QueueEstimate:
         return await self._backend.estimate(
             model=model,
@@ -332,6 +341,7 @@ class DistributedRateLimiter:
             estimated_tokens=estimated_tokens,
             priority=priority,
             busy_threshold_seconds=busy_threshold_seconds,
+            tenant=tenant,
         )
 
     async def stats(
@@ -343,6 +353,7 @@ class DistributedRateLimiter:
         priority: bool = False,
         retry_to_front: bool = False,
         busy_threshold_seconds: float | None = None,
+        tenant: str | None = None,
     ) -> tuple[QueueEstimate, ModelSnapshot]:
         stats_method = getattr(self._backend, "stats", None)
         if stats_method is not None:
@@ -356,6 +367,7 @@ class DistributedRateLimiter:
                 priority=priority,
                 retry_to_front=retry_to_front,
                 busy_threshold_seconds=busy_threshold_seconds,
+                tenant=tenant,
             )
         estimate_task = self.estimate(
             model=model,
@@ -363,6 +375,7 @@ class DistributedRateLimiter:
             estimated_tokens=estimated_tokens,
             priority=priority,
             busy_threshold_seconds=busy_threshold_seconds,
+            tenant=tenant,
         )
         snapshot_task = self.snapshot(model=model)
         return await asyncio.gather(estimate_task, snapshot_task)

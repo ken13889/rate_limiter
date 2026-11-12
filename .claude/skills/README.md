@@ -16,6 +16,7 @@ This project-local skill pack lives under `.claude/skills/` and is designed as t
 - `estimate-before-enqueueing`
 - `reject-long-queues-early`
 - `choose-queue-priority`
+- `fair-queue-tenants`
 
 ### Lifecycle and safety
 

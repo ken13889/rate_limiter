@@ -32,8 +32,9 @@ class _MonitoringBackendStub:
         estimated_tokens: int,
         priority: bool,
         busy_threshold_seconds: float | None = None,
+        tenant: str | None = None,
     ) -> QueueEstimate:
-        del limits, estimated_tokens, priority, busy_threshold_seconds
+        del limits, estimated_tokens, priority, busy_threshold_seconds, tenant
         self.estimate_calls.append(model)
         estimates = self.estimates_by_model[model]
         index = min(self.estimate_calls.count(model) - 1, len(estimates) - 1)
@@ -63,8 +64,9 @@ class _CombinedStatsBackendStub:
         priority: bool,
         retry_to_front: bool = False,
         busy_threshold_seconds: float | None = None,
+        tenant: str | None = None,
     ) -> tuple[QueueEstimate, ModelSnapshot]:
-        del limits, estimated_tokens, priority, busy_threshold_seconds
+        del limits, estimated_tokens, priority, busy_threshold_seconds, tenant
         self.stats_calls.append(model)
         return self.stats_by_model[model]
 
@@ -76,8 +78,9 @@ class _CombinedStatsBackendStub:
         estimated_tokens: int,
         priority: bool,
         busy_threshold_seconds: float | None = None,
+        tenant: str | None = None,
     ) -> QueueEstimate:
-        del model, limits, estimated_tokens, priority, busy_threshold_seconds
+        del model, limits, estimated_tokens, priority, busy_threshold_seconds, tenant
         raise AssertionError("collect_model_queue_stats should use stats() when available")
 
     async def snapshot(self, *, model: str) -> ModelSnapshot:

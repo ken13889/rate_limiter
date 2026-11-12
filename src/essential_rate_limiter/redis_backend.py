@@ -146,6 +146,14 @@ local backoff_max_ms = tonumber(ARGV[20])
 local backoff_multiplier = tonumber(ARGV[21])
 local backoff_decay_step_ms = tonumber(ARGV[22])
 local backoff_min_increase_interval_ms = tonumber(ARGV[23])
+-- The last argument is the tenant. Using #ARGV keeps the many policy arguments
+-- above from shifting this value.
+local tenant = ARGV[#ARGV] or ""
+-- Score = tag * SCORE_STRIDE + (seq % SCORE_STRIDE). The stride is 2^24, so a
+-- live queue may contain fewer than 2^24 enqueues between idle resets. That bound
+-- is far above any realistic queue lifetime and the idle TTL discards the state
+-- long before it could be reached.
+local SCORE_STRIDE = 16777216
 
 local time_parts = redis.call("TIME")
 local now_ms = (tonumber(time_parts[1]) * 1000) + math.floor(tonumber(time_parts[2]) / 1000)
@@ -263,12 +271,65 @@ local function apply_day_limit(start_ms, day_bucket, day_count, day_reset_at_ms)
     return start_ms, day_bucket, day_count, day_reset_at_ms, day_next_free_ms
 end
 
+local function lane_for_priority(flag)
+    if flag == "1" then
+        return "priority"
+    end
+    return "standard"
+end
+
+local function tenant_hash_key(lane)
+    return state_key .. ":tenant_tags:" .. lane
+end
+
+local function job_score(seq, tag)
+    if tag and tag > 0 then
+        return tag * SCORE_STRIDE + (seq % SCORE_STRIDE)
+    end
+    return seq
+end
+
+local function allocate_tag(lane)
+    local v = tonumber(redis.call("HGET", state_key, "v_" .. lane)) or 0
+    local hash = tenant_hash_key(lane)
+    local last = tonumber(redis.call("HGET", hash, tenant)) or 0
+    local tag = math.max(v, last) + 1
+    redis.call("HSET", hash, tenant, tag)
+    return tag
+end
+
+local function advance_virtual_time(lane, admitted_tag)
+    local current = tonumber(redis.call("HGET", state_key, "v_" .. lane)) or 0
+    local v = math.max(current, admitted_tag)
+    redis.call("HSET", state_key, "v_" .. lane, v)
+    -- A tenant whose last tag is not greater than V would be replaced by max(V, ...)
+    -- on its next enqueue, so its entry is dead weight. Drop it in bounded batches so
+    -- one admission never scans an unbounded hash.
+    local hash = tenant_hash_key(lane)
+    local cursor = "0"
+    local budget = 64
+    repeat
+        local res = redis.call("HSCAN", hash, cursor, "COUNT", 32)
+        cursor = res[1]
+        local items = res[2]
+        for i = 1, #items, 2 do
+            local stored = tonumber(items[i + 1]) or 0
+            if stored <= v then
+                redis.call("HDEL", hash, items[i])
+            end
+        end
+        budget = budget - 1
+    until cursor == "0" or budget <= 0
+end
+
 local function refresh_ttls()
     redis.call("PEXPIRE", state_key, effective_idle_ttl_ms)
     redis.call("PEXPIRE", priority_key, effective_idle_ttl_ms)
     redis.call("PEXPIRE", standard_key, effective_idle_ttl_ms)
     redis.call("PEXPIRE", queued_lease_key, effective_idle_ttl_ms)
     redis.call("PEXPIRE", running_key, effective_idle_ttl_ms)
+    redis.call("PEXPIRE", tenant_hash_key("priority"), effective_idle_ttl_ms)
+    redis.call("PEXPIRE", tenant_hash_key("standard"), effective_idle_ttl_ms)
 end
 
 local function queue_key_for_priority(flag)
@@ -280,6 +341,23 @@ end
 
 local function job_key_for(candidate_job_id)
     return job_prefix .. model .. ":" .. candidate_job_id
+end
+
+-- A job that is refused or abandoned never consumed its turn, so its tenant must not
+-- stay charged for it. Only the most recently assigned tag is rolled back: a later job
+-- from the same tenant owns a higher tag and must keep the tenant's credit.
+local function release_tenant_tag(candidate_job_id)
+    local candidate_job_key = job_key_for(candidate_job_id)
+    local tag = tonumber(redis.call("HGET", candidate_job_key, "tag")) or 0
+    if tag <= 0 then
+        return
+    end
+    local tenant_name = redis.call("HGET", candidate_job_key, "tenant") or ""
+    local lane = lane_for_priority(redis.call("HGET", candidate_job_key, "priority") or "0")
+    local hash = tenant_hash_key(lane)
+    if tonumber(redis.call("HGET", hash, tenant_name)) == tag then
+        redis.call("HDEL", hash, tenant_name)
+    end
 end
 
 local function job_index_key_for(candidate_job_id)
@@ -309,6 +387,7 @@ local function remove_from_queued(candidate_job_id)
     redis.call("ZREM", queued_lease_key, candidate_job_id)
     local state = redis.call("HGET", candidate_job_key, "state")
     if state ~= "running" then
+        release_tenant_tag(candidate_job_id)
         redis.call("DEL", candidate_job_key)
         drop_job_index(candidate_job_id)
     end
@@ -414,6 +493,9 @@ local function init_state()
             return "state_missing"
         end
         effective_idle_ttl_ms = idle_ttl_ms
+        -- A fresh queue has no history, so any surviving per-owner tag would place a
+        -- returning owner behind owners that arrive after the reset.
+        redis.call("DEL", tenant_hash_key("priority"), tenant_hash_key("standard"))
         redis.call(
             "HSET",
             state_key,
@@ -432,6 +514,8 @@ local function init_state()
             "day_next_free_ms", 0,
             "queue_seq", 0,
             "retry_queue_seq", 0,
+            "v_priority", 0,
+            "v_standard", 0,
             "rate_limit_backoff_level", 0,
             "rate_limit_backoff_until_ms", 0,
             "rate_limit_backoff_last_event_ms", 0,
@@ -448,18 +532,23 @@ local function init_state()
     return "ok"
 end
 
-local function next_queue_seq()
-    if retry_to_front_flag == "1" then
-        return redis.call("HINCRBY", state_key, "retry_queue_seq", -1)
-    end
-    return redis.call("HINCRBY", state_key, "queue_seq", 1)
-end
-
+-- FIXED_FAIR_QUEUE
 local function ensure_queued()
     local job_key = job_key_for(job_id)
+    local lane = lane_for_priority(priority_flag)
     local state = redis.call("HGET", job_key, "state")
     if not state then
-        local seq = next_queue_seq()
+        local seq
+        local tag = 0
+        if retry_to_front_flag == "1" then
+            -- A retry keeps the original priority of jumping ahead of normal work.
+            -- It carries no fair-queue tag, so its score stays negative and sorts
+            -- before every tagged job.
+            seq = redis.call("HINCRBY", state_key, "retry_queue_seq", -1)
+        else
+            seq = redis.call("HINCRBY", state_key, "queue_seq", 1)
+            tag = allocate_tag(lane)
+        end
         redis.call(
             "HSET",
             job_key,
@@ -468,9 +557,11 @@ local function ensure_queued()
             "priority", priority_flag,
             "submitted_at_ms", now_ms,
             "state", "queued",
-            "seq", seq
+            "seq", seq,
+            "tag", tag,
+            "tenant", tenant
         )
-        redis.call("ZADD", queue_key_for_priority(priority_flag), seq, job_id)
+        redis.call("ZADD", queue_key_for_priority(priority_flag), job_score(seq, tag), job_id)
         redis.call("ZADD", queued_lease_key, now_ms + queued_lease_ms, job_id)
         redis.call("PEXPIRE", job_key, queued_lease_ms + 1000)
         retain_job_index(job_id, queued_lease_ms + 1000)
@@ -480,16 +571,30 @@ local function ensure_queued()
     local stored_model = redis.call("HGET", job_key, "model")
     local stored_tokens = tonumber(redis.call("HGET", job_key, "estimated_tokens")) or 0
     local stored_priority = redis.call("HGET", job_key, "priority")
-    if stored_model ~= model or stored_tokens ~= estimated_tokens or stored_priority ~= priority_flag then
+    local stored_tenant = redis.call("HGET", job_key, "tenant") or ""
+    if stored_model ~= model or stored_tokens ~= estimated_tokens
+            or stored_priority ~= priority_flag or stored_tenant ~= tenant then
         return "duplicate"
     end
     if state == "running" then
         return "duplicate"
     end
 
-    local seq = tonumber(redis.call("HGET", job_key, "seq")) or next_queue_seq()
-    redis.call("HSET", job_key, "seq", seq, "state", "queued")
-    redis.call("ZADD", queue_key_for_priority(priority_flag), seq, job_id)
+    -- A re-enqueue of a queued job (the heartbeat/poll path) keeps its tag and its
+    -- position; only a job that somehow lost its sequence is given a new one.
+    local seq = tonumber(redis.call("HGET", job_key, "seq"))
+    local tag = tonumber(redis.call("HGET", job_key, "tag")) or 0
+    if not seq then
+        if retry_to_front_flag == "1" then
+            seq = redis.call("HINCRBY", state_key, "retry_queue_seq", -1)
+            tag = 0
+        else
+            seq = redis.call("HINCRBY", state_key, "queue_seq", 1)
+            tag = allocate_tag(lane)
+        end
+    end
+    redis.call("HSET", job_key, "seq", seq, "tag", tag, "state", "queued")
+    redis.call("ZADD", queue_key_for_priority(priority_flag), job_score(seq, tag), job_id)
     redis.call("ZADD", queued_lease_key, now_ms + queued_lease_ms, job_id)
     redis.call("PEXPIRE", job_key, queued_lease_ms + 1000)
     retain_job_index(job_id, queued_lease_ms + 1000)
@@ -639,6 +744,7 @@ if busy_threshold_ms > 0 and caller_eta_ms > busy_threshold_ms then
     redis.call("ZREM", priority_key, job_id)
     redis.call("ZREM", standard_key, job_id)
     redis.call("ZREM", queued_lease_key, job_id)
+    release_tenant_tag(job_id)
     redis.call("DEL", job_key)
     drop_job_index(job_id)
     refresh_ttls()
@@ -699,6 +805,10 @@ redis.call("ZREM", queued_lease_key, job_id)
 redis.call("ZADD", running_key, now_ms + running_lease_ms, job_id)
 redis.call("HSET", job_key, "state", "running", "started_at_ms", now_ms)
 redis.call("PEXPIRE", job_key, running_lease_ms + 1000)
+local admitted_tag = tonumber(redis.call("HGET", job_key, "tag")) or 0
+if admitted_tag > 0 then
+    advance_virtual_time(lane_for_priority(priority_flag), admitted_tag)
+end
 refresh_ttls()
 
 local submitted_at_ms = tonumber(redis.call("HGET", job_key, "submitted_at_ms")) or now_ms
@@ -730,6 +840,8 @@ local rpm = tonumber(ARGV[6])
 local tpm = tonumber(ARGV[7])
 local rpd = tonumber(ARGV[8])
 local busy_threshold_ms = tonumber(ARGV[9])
+local tenant = ARGV[#ARGV] or ""
+local SCORE_STRIDE = 16777216
 
 local time_parts = redis.call("TIME")
 local now_ms = (tonumber(time_parts[1]) * 1000) + math.floor(tonumber(time_parts[2]) / 1000)
@@ -1028,14 +1140,40 @@ if existing_signature and existing_signature ~= config_signature then
     ignore_state_clocks = true
 end
 
-local ahead_ids = {}
-
-for _, member in ipairs(live_priority) do
-    table.insert(ahead_ids, member)
+-- Position and ETA follow the fair order, not arrival order: the caller's
+-- hypothetical tag is what decides which queued jobs are actually ahead of it.
+local function hypothetical_score(flag)
+    local lane = "standard"
+    if flag == "1" then
+        lane = "priority"
+    end
+    local v = tonumber(redis.call("HGET", state_key, "v_" .. lane)) or 0
+    local last = tonumber(redis.call("HGET", state_key .. ":tenant_tags:" .. lane, tenant)) or 0
+    local tag = math.max(v, last) + 1
+    local seq = (tonumber(redis.call("HGET", state_key, "queue_seq")) or 0) + 1
+    return tag * SCORE_STRIDE + (seq % SCORE_STRIDE)
 end
 
+local function live_before(queue_key, limit_score)
+    local result = {}
+    local members = redis.call("ZRANGE", queue_key, 0, -1, "WITHSCORES")
+    for i = 1, #members, 2 do
+        local member = members[i]
+        local score = tonumber(members[i + 1]) or 0
+        if score < limit_score and queued_job_is_live(member) then
+            table.insert(result, member)
+        end
+    end
+    return result
+end
+
+local caller_score = hypothetical_score(priority_flag)
+local ahead_ids = {}
+for _, member in ipairs(live_before(priority_key, caller_score)) do
+    table.insert(ahead_ids, member)
+end
 if priority_flag ~= "1" then
-    for _, member in ipairs(live_standard) do
+    for _, member in ipairs(live_before(standard_key, caller_score)) do
         table.insert(ahead_ids, member)
     end
 end
@@ -1043,10 +1181,7 @@ end
 local priority_depth = #live_priority
 local standard_depth = #live_standard
 local running_count = count_live_running_jobs()
-local position = priority_depth + 1
-if priority_flag ~= "1" then
-    position = priority_depth + standard_depth + 1
-end
+local position = #ahead_ids + 1
 
 local day_bucket, day_count, day_reset_at_ms, day_next_free_ms = normalize_day_state(ignore_state_clocks)
 local caller_eta_ms = simulate_eta(
@@ -1140,10 +1275,60 @@ local backoff_max_ms = tonumber(ARGV[36])
 local backoff_multiplier = tonumber(ARGV[37])
 local backoff_decay_step_ms = tonumber(ARGV[38])
 local backoff_min_increase_interval_ms = tonumber(ARGV[39])
+local tenant = ARGV[#ARGV] or ""
+local SCORE_STRIDE = 16777216
 
 local time_parts = redis.call("TIME")
 local now_ms = (tonumber(time_parts[1]) * 1000) + math.floor(tonumber(time_parts[2]) / 1000)
 local effective_idle_ttl_ms = idle_ttl_ms
+
+local function lane_for_priority(flag)
+    if flag == "1" then
+        return "priority"
+    end
+    return "standard"
+end
+
+local function tenant_hash_key(lane)
+    return state_key .. ":tenant_tags:" .. lane
+end
+
+local function job_score(seq, tag)
+    if tag and tag > 0 then
+        return tag * SCORE_STRIDE + (seq % SCORE_STRIDE)
+    end
+    return seq
+end
+
+local function allocate_tag(lane)
+    local v = tonumber(redis.call("HGET", state_key, "v_" .. lane)) or 0
+    local hash = tenant_hash_key(lane)
+    local last = tonumber(redis.call("HGET", hash, tenant)) or 0
+    local tag = math.max(v, last) + 1
+    redis.call("HSET", hash, tenant, tag)
+    return tag
+end
+
+local function advance_virtual_time(lane, admitted_tag)
+    local current = tonumber(redis.call("HGET", state_key, "v_" .. lane)) or 0
+    local v = math.max(current, admitted_tag)
+    redis.call("HSET", state_key, "v_" .. lane, v)
+    local hash = tenant_hash_key(lane)
+    local cursor = "0"
+    local budget = 64
+    repeat
+        local res = redis.call("HSCAN", hash, cursor, "COUNT", 32)
+        cursor = res[1]
+        local items = res[2]
+        for i = 1, #items, 2 do
+            local stored = tonumber(items[i + 1]) or 0
+            if stored <= v then
+                redis.call("HDEL", hash, items[i])
+            end
+        end
+        budget = budget - 1
+    until cursor == "0" or budget <= 0
+end
 
 local function refresh_ttls()
     redis.call("PEXPIRE", state_key, effective_idle_ttl_ms)
@@ -1152,10 +1337,29 @@ local function refresh_ttls()
     redis.call("PEXPIRE", queued_lease_key, effective_idle_ttl_ms)
     redis.call("PEXPIRE", running_key, effective_idle_ttl_ms)
     redis.call("PEXPIRE", running_expected_key, effective_idle_ttl_ms)
+    redis.call("PEXPIRE", tenant_hash_key("priority"), effective_idle_ttl_ms)
+    redis.call("PEXPIRE", tenant_hash_key("standard"), effective_idle_ttl_ms)
 end
 
 local function job_key_for(candidate_job_id)
     return job_prefix .. model .. ":" .. candidate_job_id
+end
+
+-- A job that is refused or abandoned never consumed its turn, so its tenant must not
+-- stay charged for it. Only the most recently assigned tag is rolled back: a later job
+-- from the same tenant owns a higher tag and must keep the tenant's credit.
+local function release_tenant_tag(candidate_job_id)
+    local candidate_job_key = job_key_for(candidate_job_id)
+    local tag = tonumber(redis.call("HGET", candidate_job_key, "tag")) or 0
+    if tag <= 0 then
+        return
+    end
+    local tenant_name = redis.call("HGET", candidate_job_key, "tenant") or ""
+    local lane = lane_for_priority(redis.call("HGET", candidate_job_key, "priority") or "0")
+    local hash = tenant_hash_key(lane)
+    if tonumber(redis.call("HGET", hash, tenant_name)) == tag then
+        redis.call("HDEL", hash, tenant_name)
+    end
 end
 
 local function job_index_key_for(candidate_job_id)
@@ -1192,6 +1396,7 @@ local function remove_from_queued(candidate_job_id)
     redis.call("ZREM", queued_lease_key, candidate_job_id)
     local state = redis.call("HGET", candidate_job_key, "state")
     if state ~= "running" then
+        release_tenant_tag(candidate_job_id)
         redis.call("DEL", candidate_job_key)
         drop_job_index(candidate_job_id)
     end
@@ -1366,6 +1571,9 @@ local function init_state()
             return "state_missing"
         end
         effective_idle_ttl_ms = idle_ttl_ms
+        -- A fresh queue has no history, so any surviving per-owner tag would place a
+        -- returning owner behind owners that arrive after the reset.
+        redis.call("DEL", tenant_hash_key("priority"), tenant_hash_key("standard"))
         redis.call(
             "HSET",
             state_key,
@@ -1378,6 +1586,8 @@ local function init_state()
             "day_next_free_ms", 0,
             "queue_seq", 0,
             "retry_queue_seq", 0,
+            "v_priority", 0,
+            "v_standard", 0,
             "rate_limit_backoff_level", 0,
             "rate_limit_backoff_until_ms", 0,
             "rate_limit_backoff_last_event_ms", 0,
@@ -1402,18 +1612,20 @@ local function init_state()
     return "ok"
 end
 
-local function next_queue_seq()
-    if retry_to_front_flag == "1" then
-        return redis.call("HINCRBY", state_key, "retry_queue_seq", -1)
-    end
-    return redis.call("HINCRBY", state_key, "queue_seq", 1)
-end
-
+-- ADAPTIVE_FAIR_QUEUE
 local function ensure_queued()
     local job_key = job_key_for(job_id)
+    local lane = lane_for_priority(priority_flag)
     local state = redis.call("HGET", job_key, "state")
     if not state then
-        local seq = next_queue_seq()
+        local seq
+        local tag = 0
+        if retry_to_front_flag == "1" then
+            seq = redis.call("HINCRBY", state_key, "retry_queue_seq", -1)
+        else
+            seq = redis.call("HINCRBY", state_key, "queue_seq", 1)
+            tag = allocate_tag(lane)
+        end
         redis.call(
             "HSET",
             job_key,
@@ -1422,9 +1634,11 @@ local function ensure_queued()
             "priority", priority_flag,
             "submitted_at_ms", now_ms,
             "state", "queued",
-            "seq", seq
+            "seq", seq,
+            "tag", tag,
+            "tenant", tenant
         )
-        redis.call("ZADD", queue_key_for_priority(priority_flag), seq, job_id)
+        redis.call("ZADD", queue_key_for_priority(priority_flag), job_score(seq, tag), job_id)
         redis.call("ZADD", queued_lease_key, now_ms + queued_lease_ms, job_id)
         redis.call("PEXPIRE", job_key, queued_lease_ms + 1000)
         retain_job_index(job_id, queued_lease_ms + 1000)
@@ -1434,16 +1648,28 @@ local function ensure_queued()
     local stored_model = redis.call("HGET", job_key, "model")
     local stored_tokens = tonumber(redis.call("HGET", job_key, "estimated_tokens")) or 0
     local stored_priority = redis.call("HGET", job_key, "priority")
-    if stored_model ~= model or stored_tokens ~= estimated_tokens or stored_priority ~= priority_flag then
+    local stored_tenant = redis.call("HGET", job_key, "tenant") or ""
+    if stored_model ~= model or stored_tokens ~= estimated_tokens
+            or stored_priority ~= priority_flag or stored_tenant ~= tenant then
         return "duplicate"
     end
     if state == "running" then
         return "duplicate"
     end
 
-    local seq = tonumber(redis.call("HGET", job_key, "seq")) or next_queue_seq()
-    redis.call("HSET", job_key, "seq", seq, "state", "queued")
-    redis.call("ZADD", queue_key_for_priority(priority_flag), seq, job_id)
+    local seq = tonumber(redis.call("HGET", job_key, "seq"))
+    local tag = tonumber(redis.call("HGET", job_key, "tag")) or 0
+    if not seq then
+        if retry_to_front_flag == "1" then
+            seq = redis.call("HINCRBY", state_key, "retry_queue_seq", -1)
+            tag = 0
+        else
+            seq = redis.call("HINCRBY", state_key, "queue_seq", 1)
+            tag = allocate_tag(lane)
+        end
+    end
+    redis.call("HSET", job_key, "seq", seq, "tag", tag, "state", "queued")
+    redis.call("ZADD", queue_key_for_priority(priority_flag), job_score(seq, tag), job_id)
     redis.call("ZADD", queued_lease_key, now_ms + queued_lease_ms, job_id)
     redis.call("PEXPIRE", job_key, queued_lease_ms + 1000)
     retain_job_index(job_id, queued_lease_ms + 1000)
@@ -1740,6 +1966,7 @@ if busy_threshold_ms > 0 and caller_eta_ms > busy_threshold_ms then
     redis.call("ZREM", priority_key, job_id)
     redis.call("ZREM", standard_key, job_id)
     redis.call("ZREM", queued_lease_key, job_id)
+    release_tenant_tag(job_id)
     redis.call("DEL", job_key)
     drop_job_index(job_id)
     refresh_ttls()
@@ -1777,6 +2004,10 @@ redis.call(
 )
 redis.call("PEXPIRE", job_key, running_lease_ms + 1000)
 retain_job_index(job_id, running_lease_ms + 1000)
+local admitted_tag = tonumber(redis.call("HGET", job_key, "tag")) or 0
+if admitted_tag > 0 then
+    advance_virtual_time(lane_for_priority(priority_flag), admitted_tag)
+end
 refresh_ttls()
 
 local submitted_at_ms = tonumber(redis.call("HGET", job_key, "submitted_at_ms")) or now_ms
@@ -2843,6 +3074,7 @@ local standard_key = KEYS[2]
 local queued_lease_key = KEYS[3]
 local running_key = KEYS[4]
 local running_expected_key = KEYS[5]
+local state_key = KEYS[6]
 
 local job_prefix = ARGV[1]
 local job_id = ARGV[2]
@@ -2852,6 +3084,19 @@ local job_key = job_prefix .. model .. ":" .. job_id
 local state = redis.call("HGET", job_key, "state")
 if not state then
     return { "missing" }
+end
+
+local tag = tonumber(redis.call("HGET", job_key, "tag")) or 0
+if tag > 0 then
+    local tenant_name = redis.call("HGET", job_key, "tenant") or ""
+    local lane = "standard"
+    if redis.call("HGET", job_key, "priority") == "1" then
+        lane = "priority"
+    end
+    local hash = state_key .. ":tenant_tags:" .. lane
+    if tonumber(redis.call("HGET", hash, tenant_name)) == tag then
+        redis.call("HDEL", hash, tenant_name)
+    end
 end
 
 redis.call("ZREM", priority_key, job_id)
@@ -2875,6 +3120,7 @@ local standard_key = KEYS[2]
 local queued_lease_key = KEYS[3]
 local running_key = KEYS[4]
 local running_expected_key = KEYS[5]
+local state_key = KEYS[6]
 
 local job_prefix = ARGV[1]
 local job_id = ARGV[2]
@@ -2892,6 +3138,19 @@ end
 local job_model = redis.call("HGET", job_key, "model")
 if job_model and job_model ~= expected_model then
     return { "model_mismatch" }
+end
+
+local tag = tonumber(redis.call("HGET", job_key, "tag")) or 0
+if tag > 0 then
+    local tenant_name = redis.call("HGET", job_key, "tenant") or ""
+    local lane = "standard"
+    if redis.call("HGET", job_key, "priority") == "1" then
+        lane = "priority"
+    end
+    local hash = state_key .. ":tenant_tags:" .. lane
+    if tonumber(redis.call("HGET", hash, tenant_name)) == tag then
+        redis.call("HDEL", hash, tenant_name)
+    end
 end
 
 redis.call("ZREM", priority_key, job_id)
@@ -3045,6 +3304,25 @@ local function job_key_for(candidate_job_id)
     return job_prefix .. model .. ":" .. candidate_job_id
 end
 
+-- An expired or cancelled job never consumed its turn; its tenant must not stay
+-- charged for a tag nothing will be admitted for.
+local function release_tenant_tag(candidate_job_id)
+    local candidate_job_key = job_key_for(candidate_job_id)
+    local tag = tonumber(redis.call("HGET", candidate_job_key, "tag")) or 0
+    if tag <= 0 then
+        return
+    end
+    local tenant_name = redis.call("HGET", candidate_job_key, "tenant") or ""
+    local lane = "standard"
+    if redis.call("HGET", candidate_job_key, "priority") == "1" then
+        lane = "priority"
+    end
+    local hash = state_key .. ":tenant_tags:" .. lane
+    if tonumber(redis.call("HGET", hash, tenant_name)) == tag then
+        redis.call("HDEL", hash, tenant_name)
+    end
+end
+
 local function drop_job_index(candidate_job_id)
     local index_key = job_prefix .. "index:" .. candidate_job_id
     redis.call("SREM", index_key, model)
@@ -3062,6 +3340,7 @@ local function remove_from_queued(candidate_job_id)
     redis.call("ZREM", queued_lease_key, candidate_job_id)
     local state = redis.call("HGET", candidate_job_key, "state")
     if state ~= "running" then
+        release_tenant_tag(candidate_job_id)
         redis.call("DEL", candidate_job_key)
         drop_job_index(candidate_job_id)
     end
@@ -3132,6 +3411,11 @@ local state_values = redis.call(
 local state_exists = redis.call("EXISTS", state_key)
 if state_exists == 0 and (priority_depth > 0 or standard_depth > 0 or running_count > 0) then
     return { "error", "state_missing" }
+end
+if state_exists == 0 then
+    -- Virtual time is gone; keeping per-owner tags would let them outlive the queue
+    -- they were measured against.
+    redis.call("DEL", state_key .. ":tenant_tags:priority", state_key .. ":tenant_tags:standard")
 end
 
 local request_next_free_ms = tonumber(state_values[1]) or 0
@@ -3371,6 +3655,23 @@ local function advance_effective_rpm()
     end
 end
 
+local function release_tenant_tag(candidate_job_id)
+    local candidate_job_key = job_prefix .. model .. ":" .. candidate_job_id
+    local tag = tonumber(redis.call("HGET", candidate_job_key, "tag")) or 0
+    if tag <= 0 then
+        return
+    end
+    local tenant_name = redis.call("HGET", candidate_job_key, "tenant") or ""
+    local lane = "standard"
+    if redis.call("HGET", candidate_job_key, "priority") == "1" then
+        lane = "priority"
+    end
+    local hash = state_key .. ":tenant_tags:" .. lane
+    if tonumber(redis.call("HGET", hash, tenant_name)) == tag then
+        redis.call("HDEL", hash, tenant_name)
+    end
+end
+
 local function remove_from_queued(candidate_job_id)
     local candidate_job_key = job_prefix .. model .. ":" .. candidate_job_id
     redis.call("ZREM", priority_key, candidate_job_id)
@@ -3378,6 +3679,7 @@ local function remove_from_queued(candidate_job_id)
     redis.call("ZREM", queued_lease_key, candidate_job_id)
     local state = redis.call("HGET", candidate_job_key, "state")
     if state ~= "running" then
+        release_tenant_tag(candidate_job_id)
         redis.call("DEL", candidate_job_key)
         local index_key = job_prefix .. "index:" .. candidate_job_id
         redis.call("SREM", index_key, model)
@@ -4188,6 +4490,7 @@ class RedisBackend:
         retry_to_front: bool,
         busy_threshold_seconds: float,
         job_id: str,
+        tenant: str | None = None,
     ) -> tuple[list[str], list[str]]:
         return (
             list(self._keys(model)),
@@ -4210,6 +4513,7 @@ class RedisBackend:
                 str(_milliseconds(self.settings.max_poll_seconds)),
                 str(self.settings.reaper_batch_size),
                 *self._rate_limit_backoff_args(),
+                tenant or "",
             ],
         )
 
@@ -4223,6 +4527,7 @@ class RedisBackend:
         retry_to_front: bool,
         busy_threshold_seconds: float,
         job_id: str,
+        tenant: str | None = None,
     ) -> tuple[list[str], list[str]]:
         return (
             [*self._keys(model), self._running_expected_key(model)],
@@ -4243,6 +4548,7 @@ class RedisBackend:
                 str(self.settings.reaper_batch_size),
                 *self._adaptive_policy_args(),
                 *self._rate_limit_backoff_args(),
+                tenant or "",
             ],
         )
 
@@ -4254,6 +4560,7 @@ class RedisBackend:
         estimated_tokens: int,
         priority: bool,
         busy_threshold_seconds: float,
+        tenant: str | None = None,
     ) -> tuple[list[str], list[str]]:
         return (
             list(self._keys(model)),
@@ -4267,6 +4574,7 @@ class RedisBackend:
                 "" if limits.tpm is None else format(limits.tpm, ".17g"),
                 "" if limits.rpd is None else str(limits.rpd),
                 str(_nonnegative_milliseconds(busy_threshold_seconds)),
+                tenant or "",
             ],
         )
 
@@ -4278,6 +4586,7 @@ class RedisBackend:
         estimated_tokens: int,
         priority: bool,
         busy_threshold_seconds: float,
+        tenant: str | None = None,
     ) -> tuple[list[str], list[str]]:
         return (
             [*self._keys(model), self._running_expected_key(model)],
@@ -4289,6 +4598,7 @@ class RedisBackend:
                 self._adaptive_config_signature(),
                 str(_nonnegative_milliseconds(busy_threshold_seconds)),
                 *self._adaptive_policy_args(),
+                tenant or "",
             ],
         )
 
@@ -4362,6 +4672,7 @@ class RedisBackend:
         retry_to_front: bool,
         busy_threshold_seconds: float,
         job_id: str,
+        tenant: str | None = None,
     ) -> list[Any]:
         if limits.is_adaptive:
             keys, args = self._adaptive_acquire_args(
@@ -4372,6 +4683,7 @@ class RedisBackend:
                 retry_to_front=retry_to_front,
                 busy_threshold_seconds=busy_threshold_seconds,
                 job_id=job_id,
+                tenant=tenant,
             )
             script = self._adaptive_acquire_script
         else:
@@ -4383,6 +4695,7 @@ class RedisBackend:
                 retry_to_front=retry_to_front,
                 busy_threshold_seconds=busy_threshold_seconds,
                 job_id=job_id,
+                tenant=tenant,
             )
             script = self._acquire_script
         return self._require_list(await script(keys=keys, args=args, client=self._client))
@@ -4395,6 +4708,7 @@ class RedisBackend:
         estimated_tokens: int,
         priority: bool,
         busy_threshold_seconds: float,
+        tenant: str | None = None,
     ) -> list[Any]:
         if limits.is_adaptive:
             keys, args = self._adaptive_estimate_args(
@@ -4403,6 +4717,7 @@ class RedisBackend:
                 estimated_tokens=estimated_tokens,
                 priority=priority,
                 busy_threshold_seconds=busy_threshold_seconds,
+                tenant=tenant,
             )
             script = self._adaptive_estimate_script
         else:
@@ -4412,6 +4727,7 @@ class RedisBackend:
                 estimated_tokens=estimated_tokens,
                 priority=priority,
                 busy_threshold_seconds=busy_threshold_seconds,
+                tenant=tenant,
             )
             script = self._estimate_script
         return self._require_list(await script(keys=keys, args=args, client=self._client))
@@ -4843,6 +5159,7 @@ class RedisBackend:
         timeout: float | None,
         job_id: str | None,
         on_wait: Callable[[QueueEstimate], None] | None = None,
+        tenant: str | None = None,
     ) -> RedisLease:
         if not model.strip():
             raise ValueError("model must be a non-empty string")
@@ -4881,6 +5198,7 @@ class RedisBackend:
                     retry_to_front=retry_to_front,
                     busy_threshold_seconds=busy_threshold,
                     job_id=effective_job_id,
+                    tenant=tenant,
                 )
             except asyncio.CancelledError:
                 self._cancel_in_background(model=model, job_id=effective_job_id)
@@ -4939,7 +5257,7 @@ class RedisBackend:
             raise RateLimiterError(f"unexpected acquire response: {payload!r}")
 
     async def _cancel_for_model(self, *, job_id: str, model: str) -> list[Any]:
-        _, priority_key, standard_key, queued_lease_key, running_key = self._keys(model)
+        state_key, priority_key, standard_key, queued_lease_key, running_key = self._keys(model)
         return self._require_list(
             await self._cancel_script(
                 keys=[
@@ -4948,6 +5266,7 @@ class RedisBackend:
                     queued_lease_key,
                     running_key,
                     self._running_expected_key(model),
+                    state_key,
                 ],
                 args=[self._job_prefix, job_id, model],
                 client=self._client,
@@ -4955,9 +5274,11 @@ class RedisBackend:
         )
 
     async def _release_for_model(self, *, job_id: str, model: str) -> list[Any]:
+        state_key, priority_key, standard_key, queued_lease_key, running_key = self._keys(model)
         return self._require_list(
             await self._release_script(
-                keys=[*self._keys(model)[1:], self._running_expected_key(model)],
+                keys=[priority_key, standard_key, queued_lease_key, running_key,
+                      self._running_expected_key(model), state_key],
                 args=[self._job_prefix, job_id, model],
                 client=self._client,
             )
@@ -5246,6 +5567,7 @@ class RedisBackend:
         priority: bool,
         retry_to_front: bool = False,
         busy_threshold_seconds: float | None = None,
+        tenant: str | None = None,
     ) -> tuple[QueueEstimate, ModelSnapshot]:
         if not model.strip():
             raise ValueError("model must be a non-empty string")
@@ -5287,6 +5609,7 @@ class RedisBackend:
         estimated_tokens: int,
         priority: bool,
         busy_threshold_seconds: float | None = None,
+        tenant: str | None = None,
     ) -> QueueEstimate:
         if not model.strip():
             raise ValueError("model must be a non-empty string")
@@ -5311,6 +5634,7 @@ class RedisBackend:
             estimated_tokens=estimated_tokens,
             priority=priority,
             busy_threshold_seconds=busy_threshold,
+            tenant=tenant,
         )
         action = _decode_text(payload[0])
         if action == "estimate":

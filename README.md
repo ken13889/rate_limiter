@@ -7,6 +7,7 @@ It can:
 - coordinate rate limits across multiple workers with Redis
 - enforce request, token, and daily budgets per model
 - prioritize urgent work with `priority` and `standard` queue lanes
+- admit fairly between owners with `tenant=` (round-robin across owners, FIFO within one)
 - compute an exact queue ETA in Redis during admission
 - reject work early when the computed queue ETA is above a configurable threshold
 - expose cheap snapshot-based monitoring for UI polling without re-running full queue admission logic
@@ -74,6 +75,27 @@ async with DistributedRateLimiter.redis_from_url("redis://localhost:6379/0") as 
 ```
 
 This lets pending error-path cleanup tasks finish before the Redis client closes.
+
+## Fair admission between owners
+
+Pass a stable, non-secret `tenant` to `acquire`, `slot`, `run`, `estimate`, or `stats`:
+
+```python
+lease = await limiter.acquire(
+    model="gpt-5-mini",
+    limits=limits,
+    estimated_tokens=900,
+    tenant="hash-of-owner-id",
+    job_id="request-123",
+)
+```
+
+Ordering is start-time fair queuing: jobs are round-robin between tenants and
+first-in-first-out within one tenant, so an owner with ten queued requests does not
+put a new owner eleventh. Omitting `tenant` gives one shared default tenant, which is
+exactly first-in-first-out. Fairness is by request count; token or plan weighting is
+out of scope. `retry_to_front` still goes ahead of everything in its lane, and the
+priority lane is still served before the standard lane.
 
 If your provider returns actual usage, prefer calling `lease.complete()` with
 `CompletionFeedback(total_tokens=...)` so fixed TPM enforcement can reconcile
@@ -304,7 +326,8 @@ smaller workloads arrive again.
 
 ## Estimate Before Enqueueing
 
-`estimate()` gives you queue depth and ETA without consuming capacity.
+`estimate()` gives you queue depth and ETA without consuming capacity. Pass the same
+`tenant` you will use for `acquire` so the reported position reflects the fair order.
 
 ```python
 estimate = await limiter.estimate(

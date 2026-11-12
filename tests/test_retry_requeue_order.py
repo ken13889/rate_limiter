@@ -69,7 +69,9 @@ async def test_retry_to_front_is_admitted_before_older_standard_queue_entries(
                 break
             await asyncio.sleep(0.05)
 
-        assert queue == [("retry", -1.0), ("first", 2.0), ("second", 3.0)]
+        # Scores now encode a per-owner fair tag, so only the order is contractual:
+        # a retry keeps its front position ahead of older standard entries.
+        assert [job for job, _ in queue] == ["retry", "first", "second"]
 
         for task in (first_task, second_task, retry_task):
             task.cancel()
