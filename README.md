@@ -201,7 +201,13 @@ Retry semantics:
 - streaming retries only happen before the first chunk is emitted
 
 Provider-rate-limit backoff is configurable through `RedisLimiterSettings.rate_limit_backoff`.
-When `RetryPolicy(rate_limit_local_delay_seconds=0)` is left at its default, the retry wrapper now falls back to the normal exponential local delay for `429` retries instead of bypassing local delay entirely. If you need a specific local floor for a particular integration, use `RetryPolicy(rate_limit_local_delay_seconds=..., rate_limit_retry_to_front=...)`.
+`rate_limited` and `model_busy` retries are queue-managed: the retry wrapper applies
+zero local retry delay and relies on the shared Redis cooldown and limiter queue.
+Repeated `429` completions inside an active cooldown window do not raise the penalty,
+and provider retry-after hints act as a floor on the shared penalty.
+`RetryPolicy.rate_limit_local_delay_seconds` is currently inert in the executor path;
+`RetryPolicy.rate_limit_retry_to_front` and `rate_limit_retry_to_front_max_requeues`
+still control bounded front-of-queue requeues.
 
 Observability surface:
 

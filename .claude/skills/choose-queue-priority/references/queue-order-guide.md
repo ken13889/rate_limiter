@@ -3,7 +3,7 @@
 ## Main surfaces
 
 - `priority` on limiter admission
-- `retry_to_front` on acquire and retry flows
+- `retry_to_front` on `acquire()` and the retry wrapper (`slot()` and `run()` do not accept it)
 - `RetryPolicy.rate_limit_retry_to_front`
 - `RetryPolicy.rate_limit_retry_to_front_max_requeues`
 

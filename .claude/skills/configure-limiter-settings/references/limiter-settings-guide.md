@@ -15,10 +15,12 @@
 
 ## Key constraints
 
+- all timing fields must be finite and greater than zero
 - `max_poll_seconds` must be greater than or equal to `min_poll_seconds`
 - `queued_lease_seconds` must be greater than `max_poll_seconds`
 - `running_lease_seconds` must be greater than `heartbeat_interval_seconds`
 - `running_lease_seconds` must be at least 3x `heartbeat_interval_seconds`
+- `reaper_batch_size` must be greater than zero
 
 ## Practical guidance
 

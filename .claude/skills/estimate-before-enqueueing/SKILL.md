@@ -14,7 +14,7 @@ description: 'Use DistributedRateLimiter.estimate() for exact dry-run admission 
 ## Procedure
 
 1. Use `estimate()` for one-request preflight checks.
-2. Pass the same `model`, `limits`, `estimated_tokens`, and priority inputs you would use for real admission.
+2. Pass the same `model`, `limits`, `estimated_tokens`, `priority`, `tenant`, and `busy_threshold_seconds` inputs you would use for real admission. Fair-order position requires fixed limits; adaptive-mode `estimate()` ignores `tenant` and reports arrival order.
 3. Read queue position, ETA, and lane depths from the estimate result.
 4. Use polling stats instead when the use case is ongoing monitoring rather than one-request admission.
 

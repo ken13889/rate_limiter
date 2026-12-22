@@ -5,7 +5,7 @@
 - `job_id` on limiter and retry requests
 - `release()`
 - `complete()`
-- lease heartbeat and cleanup helpers
+- lease cleanup helpers and backend heartbeat (running leases are heartbeated automatically)
 
 ## Repo anchors
 
@@ -16,6 +16,6 @@
 ## Important outcomes
 
 - `release()` and `complete()` return `False` for genuinely missing jobs
-- heartbeat returns `False` for genuinely missing jobs
-- ambiguous or unsafe model resolution raises `JobResolutionError`
-- duplicate active job IDs can raise `DuplicateJobError`
+- `RedisBackend.heartbeat()` returns `False` for genuinely missing jobs; `DistributedRateLimiter` does not expose `heartbeat` directly, and running leases are heartbeated automatically by the lease object
+- ambiguous or unsafe model resolution raises `JobResolutionError`; when `model=` is supplied and the job exists under exactly one other model, release and complete resolve to that model and can return `True`
+- duplicate active job IDs can raise `DuplicateJobError`; re-acquiring the same queued job with matching parameters reuses the queued job

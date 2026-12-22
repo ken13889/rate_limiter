@@ -19,11 +19,14 @@ Use this skill to choose the smallest correct limiter surface.
 ## Things to verify
 
 - `estimated_tokens` is sized for admission, not exact billing.
-- `busy_threshold_seconds` is caller-local and should match UX tolerance.
-- `timeout` is not accidentally being used as a retry budget.
+- `busy_threshold_seconds` is a per-call maximum acceptable queue ETA. When omitted it inherits `RedisLimiterSettings.busy_threshold_seconds` (1800s default); `0` disables busy rejection.
+- Pass the same stable, non-secret `tenant` you use elsewhere so fair ordering and position stay consistent.
+- `timeout` is the local wait budget, not a retry budget.
 - If the provider exposes actual usage, pass `CompletionFeedback(total_tokens=...)` when possible.
 
 
-## Version 0.2
+## Wait callbacks and fair queueing
 
 Use `on_wait` on acquire or slot for ETA, queue position and lane depths from each existing poll. Callback failures never interrupt admission.
+
+Pass `tenant=` to `acquire`, `slot`, `run`, and `estimate` (fixed limits) for fair ordering; `stats()` accepts the argument but returns an arrival-order approximation.

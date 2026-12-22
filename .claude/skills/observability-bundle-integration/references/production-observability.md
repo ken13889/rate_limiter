@@ -23,6 +23,12 @@
 - logs: production policy by default, verbose only for active debugging
 - progress: callback or stream events for app-facing status
 
+## Optional dependencies
+
+- `PrometheusRetryMetrics` raises `RuntimeError` at construction if `prometheus-client` is not installed.
+- `TempoSpanRecorder` raises `RuntimeError` if `opentelemetry-api` is not installed; `maybe_tempo_span_recorder()` falls back to `NoOpSpanRecorder` instead, so prefer it for optional tracing.
+- Install the `observability` extra (`python -m pip install ".[observability]"`) for these integrations.
+
 ## Log-volume rule of thumb
 
 - keep metrics and traces rich

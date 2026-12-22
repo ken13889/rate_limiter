@@ -20,4 +20,4 @@
 - `jitter_ratio`
 - `rate_limit_retry_to_front`
 - `rate_limit_retry_to_front_max_requeues`
-- `rate_limit_local_delay_seconds`
+- `rate_limit_local_delay_seconds` (currently inert in the executor path; queue-managed retries use zero local delay)

@@ -17,7 +17,7 @@ description: 'Set fixed ModelLimits correctly. Use when choosing rpm, tpm, rpd, 
 2. Set `rpm`, `tpm`, and `rpd` only when they are real limits for that model.
 3. Treat `rpd` as a calendar-day quota that resets at midnight UTC.
 4. Keep `idle_ttl_seconds` long enough to preserve useful pacing state without keeping dead models forever.
-5. Switch to adaptive mode only when published limits are absent or clearly unreliable.
+5. Switch to adaptive mode only when published limits are absent or clearly unreliable. Adaptive mode is selected only when `rpm`, `tpm`, and `rpd` are all `None`; setting any one limit selects fixed mode.
 
 ## References
 

@@ -65,5 +65,6 @@ This project-local skill pack lives under `.claude/skills/` and is designed as t
 - If the repository grows new public features later, add new leaf skills instead of widening existing ones.
 
 
-Version 0.2 queue callbacks are covered by `acquire-slot-run`; cumulative admission
-throughput is covered by `poll-model-queue-stats`.
+Queue wait callbacks (`on_wait`) and per-owner fair queueing (`tenant=`) are covered by
+`acquire-slot-run` and `fair-queue-tenants`; cumulative admission throughput and
+`adaptive_window_constrained_successes` are covered by `poll-model-queue-stats`.

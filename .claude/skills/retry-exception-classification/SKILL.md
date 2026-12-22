@@ -14,7 +14,7 @@ description: 'Classify provider exceptions into RetryDecision outcomes. Use when
 ## Procedure
 
 1. Start from the observed exception type, status code, and response payload.
-2. Check whether the failure is provider-transient, provider-overloaded, provider-permanent, caller, or internal.
+2. Check whether the failure is provider-transient, provider-overloaded, provider-permanent, caller, internal, or unknown/unclassified.
 3. Confirm the resulting `RetryDecision` matches both retry behavior and sanitized user messaging.
 4. Preserve provider retry-after hints when the provider exposes them.
 5. Re-check queue order semantics after any classification change.

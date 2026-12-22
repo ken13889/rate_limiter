@@ -13,10 +13,11 @@
 ## Validation rules
 
 - `rpm` and `tpm` must be finite and greater than zero when set
-- `rpd` must be a positive integer when set
+- `rpd` must be a positive integer when set (booleans and non-integral values raise `TypeError`)
 - `idle_ttl_seconds` must be finite and greater than zero
+- At runtime, `idle_ttl_seconds` must be strictly greater than `max(max_poll_seconds, heartbeat_interval_seconds, queued_lease_seconds, running_lease_seconds)` (90s with default settings)
 
 ## Decision rule
 
-- Fixed mode when quotas are known.
-- Adaptive mode when quotas are unknown.
+- Fixed mode when quotas are known, or when any one of `rpm`, `tpm`, or `rpd` is set.
+- Adaptive mode when quotas are unknown (`rpm`, `tpm`, and `rpd` are all `None`).

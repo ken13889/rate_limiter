@@ -1,6 +1,6 @@
 ---
 name: fair-queue-tenants
-description: 'Use per-owner fair admission with tenant= on acquire, slot, run, estimate, and stats. Use when one owner must not starve another, or when queue position and ETA must reflect fair order rather than arrival order.'
+description: 'Use per-owner fair admission with tenant= on acquire, slot, run, and fixed-limit estimate. Use when one owner must not starve another, or when queue position and ETA must reflect fair order rather than arrival order. Note that stats() accepts tenant but returns an arrival-order approximation.'
 ---
 
 # Fair Queue Tenants
@@ -13,8 +13,11 @@ description: 'Use per-owner fair admission with tenant= on acquire, slot, run, e
 
 ## Procedure
 
-1. Pass a stable, non-secret `tenant` string to `acquire`, `slot`, `run`,
-   `estimate`, or `stats`. Omit it for one shared default tenant (the empty string).
+1. Pass a stable, non-secret `tenant` string to `acquire`, `slot`, `run`, and
+   `estimate` (fixed limits). `stats()` accepts `tenant` but ignores it and returns an
+   arrival-order approximation; adaptive-mode `estimate()` also ignores it.
+   `poll_queue_estimates()` / `ModelQueueEstimateRequest` have no tenant field.
+   Omit `tenant` for one shared default tenant (the empty string).
 2. Tenant tags are start-time fair queuing: `tag = max(V, last_tag[tenant]) + 1`
    per lane, and the sorted-set score is `tag * 2^24 + (seq % 2^24)`.
 3. Do not use sensitive raw identifiers as the tenant. Hash them in your application.

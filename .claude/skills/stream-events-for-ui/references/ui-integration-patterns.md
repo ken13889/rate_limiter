@@ -14,16 +14,16 @@
 
 - `queue_position` on `waiting_for_capacity` for pre-run queue placement
 - `eta_seconds` on `waiting_for_capacity` for pre-run queue ETA
-- `wait_seconds` on admitted or completed events for actual observed queue wait
+- `wait_seconds` on `attempt_started` and `job_succeeded` events for actual observed queue wait (`job_failed` does not carry it)
 - `retry_delay_seconds` on retry scheduling events for local retry delay visibility
 
 ## Event cadence
 
 - one `job_started` per wrapper job
-- one `waiting_for_capacity` and one `attempt_started` per acquire attempt
+- one `waiting_for_capacity` per attempt before acquire, and one `attempt_started` per successful acquire; a failed acquire emits `waiting_for_capacity` then a retry/deferral event, not `attempt_started`
 - one retry or queue-deferral event per reschedule decision
 - one terminal `job_succeeded` or `job_failed`
-- streamed chunks are yielded separately only when using `execute_stream_events()`
+- `execute_stream()` yields chunks only; chunks are yielded alongside progress events only with `execute_stream_events()`
 
 ## Repo anchors
 

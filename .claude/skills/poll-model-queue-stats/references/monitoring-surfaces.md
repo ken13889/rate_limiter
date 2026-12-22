@@ -22,6 +22,8 @@
 - Keep polling intervals aligned with UX needs, not with curiosity.
 
 
-## Version 0.2
+## Throughput and adaptive visibility
 
 `ModelSnapshot.admitted_total` is cumulative across idle expiry. Compare two snapshots for throughput. Counters reset only when the namespace is deleted.
+
+`adaptive_window_constrained_successes` reports successes that waited for admission in the current adaptive window.
