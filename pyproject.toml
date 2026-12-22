@@ -48,8 +48,8 @@ observability = [
 ]
 
 [project.urls]
-Repository = "https://github.com/KenKAUST/rate_limiter"
-Issues = "https://github.com/KenKAUST/rate_limiter/issues"
+Repository = "https://github.com/ken13889/rate_limiter"
+Issues = "https://github.com/ken13889/rate_limiter/issues"
 
 [tool.hatch.build.targets.sdist]
 include = [

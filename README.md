@@ -16,14 +16,27 @@ It can:
 
 ## Install
 
+Requires Python 3.10+ and a Redis server.
+
+The package is not yet published to PyPI. Install it directly from GitHub:
+
 ```bash
-python -m pip install essential-rate-limiter
+python -m pip install "git+https://github.com/ken13889/rate_limiter.git"
+```
+
+Or clone the repository and install locally:
+
+```bash
+git clone https://github.com/ken13889/rate_limiter.git
+cd rate_limiter
+python -m pip install .
 ```
 
 Optional extras:
 
-- `pip install essential-rate-limiter[observability]` for Prometheus and OpenTelemetry support used by the retry wrapper.
-- `pip install essential-rate-limiter[cookbook]` for the live probe cookbook script.
+- `python -m pip install ".[observability]"` for Prometheus and OpenTelemetry support used by the retry wrapper.
+- `python -m pip install ".[cookbook]"` for the live probe cookbook scripts.
+- `python -m pip install ".[dev]"` for development and test tooling.
 
 Import with underscores:
 
@@ -75,6 +88,31 @@ async with DistributedRateLimiter.redis_from_url("redis://localhost:6379/0") as 
 ```
 
 This lets pending error-path cleanup tasks finish before the Redis client closes.
+
+## Wait Updates and Throughput
+
+`acquire(..., on_wait=callback)` and `slot(..., on_wait=callback)` call your
+synchronous callback on every existing wait poll, without another Redis round
+trip. The callback receives a `QueueEstimate` with ETA, exact queue position, and
+lane depths. Exceptions are isolated and logged by type; acquisition continues.
+
+```python
+wait_updates = []
+
+async with limiter.slot(
+    model="gpt-5-mini",
+    limits=limits,
+    estimated_tokens=900,
+    tenant="hash-of-owner-id",
+    on_wait=wait_updates.append,
+):
+    response = await call_vendor()
+```
+
+`ModelSnapshot.admitted_total` is a cumulative per-model admission counter. It is
+incremented atomically in the admitting Redis path, survives idle state expiry,
+and resets on namespace cleanup. Use differences between snapshots to compute
+throughput.
 
 ## Fair admission between owners
 
@@ -334,6 +372,7 @@ estimate = await limiter.estimate(
     model="gpt-5-mini",
     limits=limits,
     estimated_tokens=900,
+    tenant="hash-of-owner-id",
 )
 
 print(estimate.queue_position)
@@ -407,28 +446,13 @@ except JobResolutionError:
 
 ## Public Surface
 
-Top-level imports include:
+The top-level `essential_rate_limiter` package exports:
 
-- `DistributedRateLimiter`
-- `ModelLimits`
-- `RateLimitBackoffSettings`
-- `RedisLimiterSettings`
-- `ModelBusyError`
-- `CompletionFeedback`
-- `CompletionStatus`
-- `collect_model_queue_stats()`
-- `poll_model_queue_stats()`
-
-The retry package exports:
-
-- `RateLimitedRetryExecutor`
-- `RateLimitedRequest`
-- `RetryPolicy`
-- `RetryExhaustedError`
-- `UserVisibleError`
-- `PrometheusRetryMetrics`
-- `LokiJsonFormatter`
-- `TempoSpanRecorder`
+- Limiter and configuration: `DistributedRateLimiter`, `ModelLimits`, `RedisLimiterSettings`, `RateLimitBackoffSettings`, `AdaptivePolicySettings`
+- Errors: `RateLimiterError`, `AcquireTimeoutError`, `ModelBusyError`, `JobResolutionError`, `DuplicateJobError`, `LeaseLostError`, `LeaseNotFoundError`, `CleanupFailureError`, `ConfigurationMismatchError`, `CoordinationStateLostError`
+- Types and monitoring: `CompletionFeedback`, `CompletionStatus`, `ErrorClassification`, `LeaseInfo`, `QueuePriority`, `QueueEstimate`, `ModelSnapshot`, `ModelQueueStats`, `ModelQueueMonitorRequest`, `ModelQueueEstimateRequest`, `ModelQueueEstimate`, `ModelQueueWarning`, `QueueWarningKind`, `collect_model_queue_stats()`, `poll_model_queue_stats()`
+- Retry wrapper: `RateLimitedRetryExecutor`, `RateLimitedRequest`, `RetryPolicy`, `RetryDecision`, `AttemptContext`, `RetryExhaustedError`, `StreamInterruptedError`, `UserVisibleError`, `default_exception_classifier`, `default_exception_feedback`, `default_result_feedback`
+- Streaming and observability: `RetryObservability`, `RetryLogPolicy`, `RetryProgressCallback`, `RetryProgressEvent`, `RetryProgressStage`, `RetryStreamChunk`, `PrometheusRetryMetrics`, `LokiJsonFormatter`, `TempoSpanRecorder`, `maybe_tempo_span_recorder`, `NoOpRetryMetrics`, `NoOpSpanRecorder`
 
 ## Notes
 
@@ -463,14 +487,27 @@ pytest -q tests/test_queue_scale_benchmark.py
 
 It measures the fixed-limit and adaptive hot paths at the requested queue depth and exits within the configured timeout budget.
 
+## Development
 
-### Queue wait updates and throughput (0.2)
+Install the development extras and run the unit tests from the repository root:
 
-`acquire(..., on_wait=callback)` and `slot(..., on_wait=callback)` deliver a
-`QueueEstimate` on every existing wait poll, without another Redis round trip.
-The synchronous callback receives ETA, exact position, and lane depths. Exceptions
-are isolated and logged by type; acquisition continues.
+```bash
+python -m pip install -e ".[dev]"
+pytest
+```
 
-`ModelSnapshot.admitted_total` is a cumulative per-model admission counter. It is
-incremented atomically in the admitting Lua path and survives idle state expiry.
-Use differences between snapshots to compute throughput; namespace cleanup resets it.
+Useful checks:
+
+```bash
+ruff check .
+mypy
+```
+
+The live probes under `cookbook/` and live tests require provider credentials in
+a local `.env` file, which is gitignored. Add only the variables you need, such
+as `OPENAI_API_KEY`, `GOOGLE_API_KEY`, or `OPENROUTER_API_KEY`, and never commit
+real keys.
+
+## License
+
+MIT

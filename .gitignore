@@ -12,3 +12,6 @@ build/
 dist/
 *.egg-info/
 artifacts/
+# Local/internal files
+memories/
+temp.html

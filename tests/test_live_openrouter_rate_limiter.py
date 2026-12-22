@@ -34,7 +34,7 @@ DEFAULT_REQUEST_OVERHEAD_TOKENS = 64
 DEFAULT_PROMPT_ESTIMATE_MULTIPLIER = 1.2
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 60.0
 DEFAULT_SAMPLE_INTERVAL_SECONDS = 0.25
-DEFAULT_REFERER = "https://github.com/KenKAUST/rate_limiter"
+DEFAULT_REFERER = "https://github.com/ken13889/rate_limiter"
 DEFAULT_TITLE = "essential-rate-limiter live test"
 RUN_LIVE_OPENROUTER_LIMITER_TEST = os.getenv("RUN_LIVE_OPENROUTER_LIMITER_TEST", "").strip() == "1"
 ROOT = Path(__file__).resolve().parents[1]

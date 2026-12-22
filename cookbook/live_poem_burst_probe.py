@@ -45,7 +45,7 @@ DEFAULT_PROMPT_ESTIMATE_MULTIPLIER = 1.15
 DEFAULT_OUTPUT_ROOT = ROOT / "cookbook" / "artifacts" / "live_poem_burst"
 OPENAI_BASE_URL = "https://api.openai.com/v1"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-OPENROUTER_REFERER = "https://github.com/KenKAUST/rate_limiter"
+OPENROUTER_REFERER = "https://github.com/ken13889/rate_limiter"
 OPENROUTER_TITLE = "essential-rate-limiter cookbook burst probe"
 
 
