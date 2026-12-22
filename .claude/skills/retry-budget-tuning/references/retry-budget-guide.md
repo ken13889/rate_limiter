@@ -6,7 +6,7 @@
 
 ## Repo anchors
 
-- Retry policy type: `src/essential_rate_limiter/retry.py`
+- Retry policy type: `src/rate_limiter/retry.py`
 - Retry wrapper overview: `README.md`
 - Retry executor tests: `tests/test_retry_executor.py`
 

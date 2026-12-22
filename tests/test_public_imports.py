@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from essential_rate_limiter import (
+from rate_limiter import (
     CompletionFeedback,
     CompletionStatus,
     DistributedRateLimiter,

@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from essential_rate_limiter import (
+from rate_limiter import (
     DistributedRateLimiter,
     ModelLimits,
     ModelQueueMonitorRequest,
@@ -35,7 +35,7 @@ DEFAULT_PROMPT_ESTIMATE_MULTIPLIER = 1.2
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 60.0
 DEFAULT_SAMPLE_INTERVAL_SECONDS = 0.25
 DEFAULT_REFERER = "https://github.com/ken13889/rate_limiter"
-DEFAULT_TITLE = "essential-rate-limiter live test"
+DEFAULT_TITLE = "rate_limiter live test"
 RUN_LIVE_OPENROUTER_LIMITER_TEST = os.getenv("RUN_LIVE_OPENROUTER_LIMITER_TEST", "").strip() == "1"
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -856,7 +856,7 @@ def _maybe_write_plot(path: Path, samples: list[SnapshotSample]) -> bool:
         label="provider inflight",
         color="#117733",
     )
-    axis.set_title("Essential rate limiter OpenRouter burst probe")
+    axis.set_title("Rate limiter OpenRouter burst probe")
     axis.set_xlabel("Elapsed seconds")
     axis.set_ylabel("Jobs")
     axis.grid(alpha=0.3)

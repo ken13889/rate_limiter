@@ -8,7 +8,7 @@
 
 ## Repo anchors
 
-- Backoff settings type: `src/essential_rate_limiter/config.py`
+- Backoff settings type: `src/rate_limiter/config.py`
 - Retry wrapper rate-limit notes: `README.md`
 - Retry behavior tests: `tests/test_retry_executor.py`
 

@@ -5,7 +5,7 @@ import os
 
 import pytest
 
-from essential_rate_limiter import DistributedRateLimiter, ModelLimits
+from rate_limiter import DistributedRateLimiter, ModelLimits
 
 
 @pytest.mark.asyncio

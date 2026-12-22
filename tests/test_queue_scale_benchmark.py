@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from essential_rate_limiter import DistributedRateLimiter, ModelLimits
+from rate_limiter import DistributedRateLimiter, ModelLimits
 
 QUEUE_SIZE = int(os.getenv("QUEUE_SCALE_BENCHMARK_SIZE", "1000"))
 TIMEOUT_SECONDS = float(os.getenv("QUEUE_SCALE_BENCHMARK_TIMEOUT_SECONDS", "55.0"))

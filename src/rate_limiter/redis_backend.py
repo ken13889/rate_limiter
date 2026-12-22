@@ -43,7 +43,7 @@ else:  # pragma: no cover
     Redis = Any
 
 
-LOGGER = logging.getLogger("essential_rate_limiter")
+LOGGER = logging.getLogger("rate_limiter")
 
 DEFAULT_ADAPTIVE_POLICY = AdaptivePolicySettings()
 DEFAULT_RATE_LIMIT_BACKOFF = RateLimitBackoffSettings()
@@ -3963,7 +3963,7 @@ class RedisLease:
         self._last_heartbeat_success_monotonic = time.monotonic()
         self._heartbeat_task = asyncio.create_task(
             self._heartbeat_loop(),
-            name=f"essential-rate-limiter-heartbeat-{self.info.job_id}",
+            name=f"rate_limiter-heartbeat-{self.info.job_id}",
         )
 
     def _backend_heartbeat_accepts_idle_ttl_ms(self) -> bool:
@@ -4243,7 +4243,7 @@ class RedisLease:
                 complete_task = self._track_complete_task(
                     asyncio.create_task(
                         self._complete_once(feedback),
-                        name=f"essential-rate-limiter-complete-{self.info.job_id}",
+                        name=f"rate_limiter-complete-{self.info.job_id}",
                     )
                 )
 
@@ -4284,7 +4284,7 @@ class RedisLease:
                 release_task = self._track_release_task(
                     asyncio.create_task(
                         self._release_once(),
-                        name=f"essential-rate-limiter-release-{self.info.job_id}",
+                        name=f"rate_limiter-release-{self.info.job_id}",
                     )
                 )
 
@@ -4324,7 +4324,7 @@ class RedisLease:
                 complete_task = self._track_complete_task(
                     asyncio.create_task(
                         self._cleanup_complete_with_retries(feedback),
-                        name=f"essential-rate-limiter-cleanup-complete-{self.info.job_id}",
+                        name=f"rate_limiter-cleanup-complete-{self.info.job_id}",
                     )
                 )
 
@@ -4354,7 +4354,7 @@ class RedisLease:
                 release_task = self._track_release_task(
                     asyncio.create_task(
                         self._cleanup_release_with_retries(),
-                        name=f"essential-rate-limiter-cleanup-release-{self.info.job_id}",
+                        name=f"rate_limiter-cleanup-release-{self.info.job_id}",
                     )
                 )
 
@@ -5736,7 +5736,7 @@ class RedisBackend:
     def _cancel_in_background(self, *, model: str, job_id: str) -> None:
         _start_background_task(
             self.cancel(model=model, job_id=job_id),
-            name=f"essential-rate-limiter-cancel-{job_id}",
+            name=f"rate_limiter-cancel-{job_id}",
             failure_message="queued job cancellation failed after acquire cancellation",
             extra={"job_id": job_id, "model": model},
         )

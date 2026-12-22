@@ -1,6 +1,6 @@
 # Retry Observability Cookbook
 
-This guide shows how to use the retry observability and streaming progress features that were added to `essential_rate_limiter`.
+This guide shows how to use the retry observability and streaming progress features that were added to `rate_limiter`.
 
 Use these examples when you want:
 
@@ -15,7 +15,7 @@ Use these examples when you want:
 Use this when your website already owns the Grafana stack and you want to pass the services into the library.
 
 ```python
-from essential_rate_limiter import (
+from rate_limiter import (
     DistributedRateLimiter,
     ModelLimits,
     PrometheusRetryMetrics,
@@ -59,14 +59,14 @@ Use this only for troubleshooting. It enables retry scheduling and attempt-failu
 ```python
 import logging
 
-from essential_rate_limiter import (
+from rate_limiter import (
     LokiJsonFormatter,
     RateLimitedRetryExecutor,
     RetryLogPolicy,
     RetryObservability,
 )
 
-retry_logger = logging.getLogger("essential_rate_limiter.retry")
+retry_logger = logging.getLogger("rate_limiter.retry")
 retry_logger.setLevel(logging.INFO)
 retry_logger.propagate = False
 
@@ -95,7 +95,7 @@ Recommended split:
 Use this when your app wants push-style backend status updates for every retried operation.
 
 ```python
-from essential_rate_limiter import RetryObservability, RetryProgressEvent
+from rate_limiter import RetryObservability, RetryProgressEvent
 
 progress_buffer: list[RetryProgressEvent] = []
 
@@ -132,7 +132,7 @@ Each `RetryProgressEvent` includes essential fields such as:
 Use this when you want request-local progress handling without changing the executor defaults.
 
 ```python
-from essential_rate_limiter import RetryProgressEvent
+from rate_limiter import RetryProgressEvent
 
 request_progress: list[RetryProgressEvent] = []
 
@@ -154,7 +154,7 @@ This composes cleanly with an executor-level callback. The per-call callback is 
 Use this when the provider call is not streamed but the UI still needs retry/backoff visibility.
 
 ```python
-from essential_rate_limiter import RetryProgressEvent
+from rate_limiter import RetryProgressEvent
 
 async def call_provider(provider_client, context):
     response = await provider_client.responses.create(
@@ -205,7 +205,7 @@ This preserves the original contract: only chunks are yielded.
 Use this when the UI needs both backend progress and provider output from a single async stream.
 
 ```python
-from essential_rate_limiter import RetryProgressEvent, RetryStreamChunk
+from rate_limiter import RetryProgressEvent, RetryStreamChunk
 
 stream = await executor.execute_stream_events(
     client,
@@ -231,7 +231,7 @@ Use this when your web server streams newline-delimited SSE events to the browse
 ```python
 import json
 
-from essential_rate_limiter import RetryProgressEvent, RetryStreamChunk
+from rate_limiter import RetryProgressEvent, RetryStreamChunk
 
 
 def encode_sse(payload: dict[str, object]) -> bytes:
@@ -274,7 +274,7 @@ Suggested browser handling:
 Use this when your backend pushes retry progress and chunks over a WebSocket.
 
 ```python
-from essential_rate_limiter import RetryProgressEvent, RetryStreamChunk
+from rate_limiter import RetryProgressEvent, RetryStreamChunk
 
 
 async def stream_to_websocket(websocket):
@@ -310,7 +310,7 @@ Use this when a worker should emit progress into an internal queue instead of di
 ```python
 import asyncio
 
-from essential_rate_limiter import RetryProgressEvent
+from rate_limiter import RetryProgressEvent
 
 progress_queue: asyncio.Queue[RetryProgressEvent] = asyncio.Queue()
 
@@ -360,7 +360,7 @@ Use this when your HTTP layer, worker runtime, or task tracker already owns stat
 ```python
 import asyncio
 
-from essential_rate_limiter import RetryProgressEvent, RetryProgressStage
+from rate_limiter import RetryProgressEvent, RetryProgressStage
 
 request_state = {
     "stage": "queued",
@@ -398,7 +398,7 @@ Use this when your app already has its own status transport and you want to keep
 ```python
 import asyncio
 
-from essential_rate_limiter import RetryProgressEvent
+from rate_limiter import RetryProgressEvent
 
 status_queue: asyncio.Queue[dict[str, object]] = asyncio.Queue()
 

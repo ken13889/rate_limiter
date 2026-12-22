@@ -19,7 +19,7 @@
 
 ## Repo anchors
 
-- Adaptive settings: `src/essential_rate_limiter/config.py`
+- Adaptive settings: `src/rate_limiter/config.py`
 - Adaptive behavior overview: `README.md`
 - Deep regression coverage: `tests/test_redis_limiter.py`
 

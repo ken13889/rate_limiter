@@ -757,7 +757,7 @@ class RateLimitedRetryExecutor:
         self._logger = (
             logger
             or observability_bundle.logger
-            or logging.getLogger("essential_rate_limiter.retry")
+            or logging.getLogger("rate_limiter.retry")
         )
         self._metrics = metrics or observability_bundle.metrics or NoOpRetryMetrics()
         self._span_recorder = (
@@ -1951,7 +1951,7 @@ class RateLimitedRetryExecutor:
 
         pump_task = asyncio.create_task(
             pump_stream(),
-            name="essential-rate-limiter-stream-events",
+            name="rate_limiter-stream-events",
         )
 
         async def _events() -> AsyncIterator[RetryProgressEvent | RetryStreamChunk[ChunkT]]:

@@ -24,7 +24,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from essential_rate_limiter import (  # noqa: E402
+from rate_limiter import (  # noqa: E402
     DistributedRateLimiter,
     ModelLimits,
     RateLimitedRequest,
@@ -228,7 +228,7 @@ def _configure_retry_logger(*, enabled: bool) -> None:
     if not enabled:
         return
 
-    logger = logging.getLogger("essential_rate_limiter.retry")
+    logger = logging.getLogger("rate_limiter.retry")
     logger.setLevel(logging.INFO)
     logger.propagate = False
 

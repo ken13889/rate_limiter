@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from essential_rate_limiter import DistributedRateLimiter, ModelLimits
+from rate_limiter import DistributedRateLimiter, ModelLimits
 
 PROMPT = "Write medium length poem about math, anything, no questions, just write, think hard"
 DEFAULT_AGENT_COUNT = 50
@@ -494,7 +494,7 @@ def _maybe_write_plot(path: Path, samples: list[SnapshotSample]) -> bool:
         label="running jobs",
         color="#005f99",
     )
-    axis.set_title("Essential rate limiter live queue vs running jobs")
+    axis.set_title("Rate limiter live queue vs running jobs")
     axis.set_xlabel("Elapsed seconds")
     axis.set_ylabel("Jobs")
     axis.grid(alpha=0.3)

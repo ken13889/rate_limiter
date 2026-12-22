@@ -8,8 +8,8 @@ from typing import Any
 
 import pytest
 
-import essential_rate_limiter.redis_backend as redis_backend_module
-from essential_rate_limiter import (
+import rate_limiter.redis_backend as redis_backend_module
+from rate_limiter import (
     AdaptivePolicySettings,
     CompletionFeedback,
     CompletionStatus,
@@ -26,7 +26,7 @@ from essential_rate_limiter import (
     RedisLimiterSettings,
     RetryPolicy,
 )
-from essential_rate_limiter.redis_backend import RedisBackend
+from rate_limiter.redis_backend import RedisBackend
 
 
 async def _redis_now_ms(redis_client: object) -> int:

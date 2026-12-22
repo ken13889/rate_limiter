@@ -9,8 +9,8 @@
 
 ## Repo anchors
 
-- Settings types: `src/essential_rate_limiter/config.py`
-- Limiter construction: `src/essential_rate_limiter/limiter.py`
+- Settings types: `src/rate_limiter/config.py`
+- Limiter construction: `src/rate_limiter/limiter.py`
 - Quick-start ownership guidance: `README.md`
 
 ## Key constraints

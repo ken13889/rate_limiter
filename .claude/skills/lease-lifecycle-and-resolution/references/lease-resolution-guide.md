@@ -10,7 +10,7 @@
 ## Repo anchors
 
 - Public notes on job resolution: `README.md`
-- Public error types: `src/essential_rate_limiter/errors.py`
+- Public error types: `src/rate_limiter/errors.py`
 - Lifecycle and heartbeat tests: `tests/test_limiter_runtime.py`
 
 ## Important outcomes

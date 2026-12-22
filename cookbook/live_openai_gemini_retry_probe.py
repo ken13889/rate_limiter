@@ -23,7 +23,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from essential_rate_limiter import (  # noqa: E402
+from rate_limiter import (  # noqa: E402
     AdaptivePolicySettings,
     CompletionFeedback,
     DistributedRateLimiter,
@@ -37,7 +37,7 @@ from essential_rate_limiter import (  # noqa: E402
     default_exception_classifier,
     default_result_feedback,
 )
-import essential_rate_limiter.retry as retry_executor_module  # noqa: E402
+import rate_limiter.retry as retry_executor_module  # noqa: E402
 
 try:
     from google import genai  # type: ignore[import-not-found]

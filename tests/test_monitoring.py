@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 
 import pytest
 
-from essential_rate_limiter import (
+from rate_limiter import (
     DistributedRateLimiter,
     ModelLimits,
     ModelQueueMonitorRequest,
@@ -14,7 +14,7 @@ from essential_rate_limiter import (
     collect_model_queue_stats,
     poll_model_queue_stats,
 )
-from essential_rate_limiter.types import ModelSnapshot
+from rate_limiter.types import ModelSnapshot
 
 
 @dataclass(slots=True)

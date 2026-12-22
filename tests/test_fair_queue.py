@@ -13,7 +13,7 @@ import asyncio
 
 import pytest
 
-from essential_rate_limiter import ModelBusyError, ModelLimits
+from rate_limiter import ModelBusyError, ModelLimits
 
 
 async def _enqueue(limiter, limits, tenant, job_id, order, priority=False):

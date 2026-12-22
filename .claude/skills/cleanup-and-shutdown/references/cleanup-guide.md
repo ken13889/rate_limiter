@@ -9,7 +9,7 @@
 ## Repo anchors
 
 - Limiter ownership example: `README.md`
-- Limiter cleanup behavior: `src/essential_rate_limiter/limiter.py`
+- Limiter cleanup behavior: `src/rate_limiter/limiter.py`
 - Runtime cleanup tests: `tests/test_limiter_runtime.py`
 
 ## Notes

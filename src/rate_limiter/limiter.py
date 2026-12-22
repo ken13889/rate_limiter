@@ -21,7 +21,7 @@ from .types import (
 
 T = TypeVar("T")
 
-LOGGER = logging.getLogger("essential_rate_limiter")
+LOGGER = logging.getLogger("rate_limiter")
 
 
 def _exception_feedback(exc: BaseException) -> CompletionFeedback:
@@ -39,14 +39,14 @@ def _background_cleanup_task(
             Callable[[CompletionFeedback], Coroutine[Any, Any, bool]],
             cleanup_complete,
         )(feedback)
-        task_name = f"essential-rate-limiter-complete-{lease.job_id}"
+        task_name = f"rate_limiter-complete-{lease.job_id}"
     else:
         cleanup_release = getattr(lease, "cleanup_release", None)
         if cleanup_release is not None:
             coroutine = cast(Callable[[], Coroutine[Any, Any, bool]], cleanup_release)()
         else:
             coroutine = lease.release()
-        task_name = f"essential-rate-limiter-release-{lease.job_id}"
+        task_name = f"rate_limiter-release-{lease.job_id}"
     return asyncio.create_task(
         coroutine,
         name=task_name,
@@ -208,12 +208,12 @@ class DistributedRateLimiter:
         url: str,
         *,
         settings: RedisLimiterSettings | None = None,
-        namespace: str = "essential-rate-limiter:v1",
+        namespace: str = "rate_limiter:v1",
         **kwargs: Any,
     ) -> DistributedRateLimiter:
         if settings is None:
             effective_settings = RedisLimiterSettings(namespace=namespace)
-        elif namespace != "essential-rate-limiter:v1" and settings.namespace != namespace:
+        elif namespace != "rate_limiter:v1" and settings.namespace != namespace:
             effective_settings = replace(settings, namespace=namespace)
         else:
             effective_settings = settings

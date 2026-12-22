@@ -14,7 +14,7 @@
 ## Other checks
 
 - compile changed Python files with `python -m py_compile ...`
-- run `ruff check .` and `mypy` for changes under `src/essential_rate_limiter/`
+- run `ruff check .` and `mypy` for changes under `src/rate_limiter/`
 - verify each `.claude/skills/*/SKILL.md` has frontmatter `name` matching its folder name and a non-empty `description`
 
 ## Rule

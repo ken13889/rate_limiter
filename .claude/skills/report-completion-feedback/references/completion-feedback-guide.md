@@ -8,9 +8,9 @@
 
 ## Repo anchors
 
-- Feedback types: `src/essential_rate_limiter/types.py`
+- Feedback types: `src/rate_limiter/types.py`
 - Quick-start and adaptive notes: `README.md`
-- Retry feedback helpers: `src/essential_rate_limiter/retry.py`
+- Retry feedback helpers: `src/rate_limiter/retry.py`
 
 ## What matters most
 

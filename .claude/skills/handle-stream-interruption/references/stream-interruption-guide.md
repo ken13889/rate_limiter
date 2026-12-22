@@ -9,7 +9,7 @@
 
 ## Repo anchors
 
-- Streaming retry implementation: `src/essential_rate_limiter/retry.py`
+- Streaming retry implementation: `src/rate_limiter/retry.py`
 - Streaming contract notes: `README.md`
 - Streaming retry tests: `tests/test_retry_executor.py`
 

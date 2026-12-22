@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator
 
 import pytest
 
-from essential_rate_limiter import DistributedRateLimiter
+from rate_limiter import DistributedRateLimiter
 
 _DEFAULT_REDIS_URL = "redis://localhost:6379/15"
 REDIS_URL = os.getenv("TEST_REDIS_URL", _DEFAULT_REDIS_URL)
@@ -25,7 +25,7 @@ def _one_redis_endpoint():
     if REDIS_URL == _DEFAULT_REDIS_URL:
         yield
         return
-    from essential_rate_limiter.redis_backend import RedisBackend
+    from rate_limiter.redis_backend import RedisBackend
 
     original_backend = RedisBackend.__dict__["from_url"]
     original_limiter = DistributedRateLimiter.__dict__["redis_from_url"]

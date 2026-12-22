@@ -8,7 +8,7 @@
 
 ## Repo anchors
 
-- Retry executor implementation: `src/essential_rate_limiter/retry.py`
+- Retry executor implementation: `src/rate_limiter/retry.py`
 - Streaming examples: `README.md`
 - Observability cookbook: `cookbook/retry_observability_examples.md`
 

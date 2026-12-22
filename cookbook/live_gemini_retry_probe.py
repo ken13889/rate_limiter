@@ -22,7 +22,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from essential_rate_limiter import (  # noqa: E402
+from rate_limiter import (  # noqa: E402
     AdaptivePolicySettings,
     CompletionFeedback,
     DistributedRateLimiter,
@@ -33,7 +33,7 @@ from essential_rate_limiter import (  # noqa: E402
     RedisLimiterSettings,
     RetryPolicy,
 )
-import essential_rate_limiter.retry as retry_executor_module  # noqa: E402
+import rate_limiter.retry as retry_executor_module  # noqa: E402
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
 DEFAULT_OUTPUT_ROOT = ROOT / "cookbook" / "artifacts" / "live_gemini_retry"

@@ -12,7 +12,7 @@ Use this skill to choose the smallest correct limiter surface.
 
 ## Repo anchors
 
-- Public helper entrypoints: `src/essential_rate_limiter/limiter.py`
+- Public helper entrypoints: `src/rate_limiter/limiter.py`
 - Quick-start usage: `README.md`
 - Cleanup failure behavior: `tests/test_limiter_runtime.py`
 

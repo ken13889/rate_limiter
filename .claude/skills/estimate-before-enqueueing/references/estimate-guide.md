@@ -6,8 +6,8 @@
 
 ## Repo anchors
 
-- Estimate flow: `src/essential_rate_limiter/limiter.py`
-- Queue estimate types: `src/essential_rate_limiter/types.py`
+- Estimate flow: `src/rate_limiter/limiter.py`
+- Queue estimate types: `src/rate_limiter/types.py`
 - Estimate examples: `README.md`
 
 ## Choose the right tool

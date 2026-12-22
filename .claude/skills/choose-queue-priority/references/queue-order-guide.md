@@ -9,8 +9,8 @@
 
 ## Repo anchors
 
-- Limiter acquisition arguments: `src/essential_rate_limiter/limiter.py`
-- Retry policy knobs: `src/essential_rate_limiter/retry.py`
+- Limiter acquisition arguments: `src/rate_limiter/limiter.py`
+- Retry policy knobs: `src/rate_limiter/retry.py`
 - Requeue-order regression tests: `tests/test_retry_requeue_order.py`
 
 ## Practical guidance

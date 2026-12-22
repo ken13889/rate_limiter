@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from essential_rate_limiter import (
+from rate_limiter import (
     CompletionFeedback,
     CompletionStatus,
     ErrorClassification,
@@ -33,8 +33,8 @@ from essential_rate_limiter import (
     default_exception_feedback,
     default_result_feedback,
 )
-from essential_rate_limiter.errors import ModelBusyError
-from essential_rate_limiter.retry import AttemptContext
+from rate_limiter.errors import ModelBusyError
+from rate_limiter.retry import AttemptContext
 
 
 @dataclass(slots=True)
@@ -1049,7 +1049,7 @@ async def test_execute_stream_logs_retry_events_before_first_chunk(
         ),
         log_policy=RetryLogPolicy.verbose(),
     )
-    caplog.set_level(logging.INFO, logger="essential_rate_limiter.retry")
+    caplog.set_level(logging.INFO, logger="rate_limiter.retry")
     calls = 0
 
     async def operation(client: object, context: Any) -> AsyncIterator[str]:
@@ -1087,7 +1087,7 @@ async def test_execute_stream_production_log_policy_suppresses_retry_chatter(
             jitter_ratio=0.0,
         ),
     )
-    caplog.set_level(logging.INFO, logger="essential_rate_limiter.retry")
+    caplog.set_level(logging.INFO, logger="rate_limiter.retry")
     calls = 0
 
     async def operation(client: object, context: Any) -> AsyncIterator[str]:
@@ -1619,7 +1619,7 @@ async def test_execute_stream_never_started_does_not_emit_job_metrics() -> None:
 def test_loki_json_formatter_serializes_extra_fields() -> None:
     formatter = LokiJsonFormatter()
     record = logging.LogRecord(
-        name="essential_rate_limiter.retry",
+        name="rate_limiter.retry",
         level=logging.INFO,
         pathname=__file__,
         lineno=1,

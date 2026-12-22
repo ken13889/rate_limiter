@@ -20,8 +20,8 @@ from typing import Any
 
 import pytest
 
-import essential_rate_limiter.retry as retry_executor_module
-from essential_rate_limiter import (
+import rate_limiter.retry as retry_executor_module
+from rate_limiter import (
     AdaptivePolicySettings,
     CompletionFeedback,
     DistributedRateLimiter,

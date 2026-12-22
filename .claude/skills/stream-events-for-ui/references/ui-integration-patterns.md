@@ -27,8 +27,8 @@
 
 ## Repo anchors
 
-- Progress event types: `src/essential_rate_limiter/types.py`
-- Stream event API: `src/essential_rate_limiter/retry.py`
+- Progress event types: `src/rate_limiter/types.py`
+- Stream event API: `src/rate_limiter/retry.py`
 - Cookbook examples: `cookbook/retry_observability_examples.md`
 - Live probe: `cookbook/live_openai_stream_retry_probe.py`
 

@@ -11,8 +11,8 @@
 
 ## Repo anchors
 
-- Observability types: `src/essential_rate_limiter/retry_observability.py`
-- Retry executor integration points: `src/essential_rate_limiter/retry.py`
+- Observability types: `src/rate_limiter/retry_observability.py`
+- Retry executor integration points: `src/rate_limiter/retry.py`
 - Host integration examples: `README.md`
 - Cookbook examples: `cookbook/retry_observability_examples.md`
 

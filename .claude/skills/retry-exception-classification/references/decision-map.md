@@ -13,8 +13,8 @@
 
 ## Repo anchors
 
-- Classification logic: `src/essential_rate_limiter/retry.py`
-- Sanitized retry errors: `src/essential_rate_limiter/retry_errors.py`
+- Classification logic: `src/rate_limiter/retry.py`
+- Sanitized retry errors: `src/rate_limiter/retry_errors.py`
 - Retry behavior tests: `tests/test_retry_executor.py`
 
 ## Notes

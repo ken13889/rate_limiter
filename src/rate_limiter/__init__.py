@@ -62,7 +62,7 @@ from .types import (
 )
 
 try:
-    __version__ = version("essential-rate-limiter")
+    __version__ = version("rate_limiter")
 except PackageNotFoundError:
     __version__ = "0.3.0"
 

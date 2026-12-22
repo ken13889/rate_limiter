@@ -6,7 +6,7 @@
 
 ## Repo anchors
 
-- Limit validation: `src/essential_rate_limiter/config.py`
+- Limit validation: `src/rate_limiter/config.py`
 - Quick-start fixed-limit examples: `README.md`
 - Runtime behavior and validation tests: `tests/test_redis_limiter.py`
 

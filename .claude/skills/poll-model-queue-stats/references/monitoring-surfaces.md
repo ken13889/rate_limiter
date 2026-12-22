@@ -10,8 +10,8 @@
 
 ## Repo anchors
 
-- Monitoring helpers: `src/essential_rate_limiter/monitoring.py`
-- Queue monitoring types: `src/essential_rate_limiter/types.py`
+- Monitoring helpers: `src/rate_limiter/monitoring.py`
+- Queue monitoring types: `src/rate_limiter/types.py`
 - Monitoring examples: `README.md`
 - Monitoring regression tests: `tests/test_monitoring.py`
 

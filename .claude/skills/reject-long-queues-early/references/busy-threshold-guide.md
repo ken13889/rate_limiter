@@ -9,8 +9,8 @@
 ## Repo anchors
 
 - Busy-threshold examples: `README.md`
-- Request validation: `src/essential_rate_limiter/retry.py`
-- Admission helpers: `src/essential_rate_limiter/limiter.py`
+- Request validation: `src/rate_limiter/retry.py`
+- Admission helpers: `src/rate_limiter/limiter.py`
 
 ## Important distinction
 

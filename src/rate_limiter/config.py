@@ -276,7 +276,7 @@ class ModelLimits:
 
 @dataclass(frozen=True, slots=True)
 class RedisLimiterSettings:
-    namespace: str = "essential-rate-limiter:v1"
+    namespace: str = "rate_limiter:v1"
     busy_threshold_seconds: float = 1_800.0
     queued_lease_seconds: float = 10.0
     running_lease_seconds: float = 90.0

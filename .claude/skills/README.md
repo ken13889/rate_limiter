@@ -1,4 +1,4 @@
-# Essential Rate Limiter Skills
+# Rate Limiter Skills
 
 This project-local skill pack lives under `.claude/skills/` and is designed as the complete current skill tree for this repository.
 

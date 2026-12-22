@@ -1,6 +1,6 @@
-# Essential Rate Limiter
+# Rate Limiter
 
-`essential-rate-limiter` is an async, Redis-backed rate limiter for shared model or API capacity.
+`rate_limiter` is an async, Redis-backed rate limiter for shared model or API capacity.
 
 It can:
 
@@ -38,10 +38,10 @@ Optional extras:
 - `python -m pip install ".[cookbook]"` for the live probe cookbook scripts.
 - `python -m pip install ".[dev]"` for development and test tooling.
 
-Import with underscores:
+Import the package:
 
 ```python
-from essential_rate_limiter import DistributedRateLimiter, ModelLimits
+from rate_limiter import DistributedRateLimiter, ModelLimits
 ```
 
 ## Quick Start
@@ -49,7 +49,7 @@ from essential_rate_limiter import DistributedRateLimiter, ModelLimits
 Use fixed vendor limits when you know them.
 
 ```python
-from essential_rate_limiter import DistributedRateLimiter, ModelBusyError, ModelLimits
+from rate_limiter import DistributedRateLimiter, ModelBusyError, ModelLimits
 
 limiter = DistributedRateLimiter.redis_from_url(
     "redis://localhost:6379/0",
@@ -162,7 +162,7 @@ Use it when you want provider calls to:
 - emit Prometheus metrics, Loki-friendly JSON logs, and Tempo spans when configured
 
 ```python
-from essential_rate_limiter import (
+from rate_limiter import (
     DistributedRateLimiter,
     ModelLimits,
     RateLimitedRequest,
@@ -220,7 +220,7 @@ Observability surface:
 Website integration example:
 
 ```python
-from essential_rate_limiter import (
+from rate_limiter import (
     PrometheusRetryMetrics,
     RateLimitedRetryExecutor,
     RetryLogPolicy,
@@ -248,7 +248,7 @@ This library stays provider-neutral. If your platform already uses Grafana with 
 Streaming example:
 
 ```python
-from essential_rate_limiter import (
+from rate_limiter import (
     ModelLimits,
     RateLimitedRequest,
     RateLimitedRetryExecutor,
@@ -314,7 +314,7 @@ The retry wrapper also keeps explicit caller budgets authoritative. Setting a la
 `RetryPolicy.max_elapsed_seconds`.
 
 ```python
-from essential_rate_limiter import DistributedRateLimiter, ModelBusyError, ModelLimits
+from rate_limiter import DistributedRateLimiter, ModelBusyError, ModelLimits
 
 limiter = DistributedRateLimiter.redis_from_url("redis://localhost:6379/0")
 limits = ModelLimits(rpm=600, tpm=120_000)
@@ -335,7 +335,7 @@ except ModelBusyError as exc:
 If you do not know the real quotas yet, construct `ModelLimits()` with no `rpm`, `tpm`, or `rpd`. The limiter will fall back to adaptive control for that model.
 
 ```python
-from essential_rate_limiter import CompletionFeedback, DistributedRateLimiter, ModelLimits
+from rate_limiter import CompletionFeedback, DistributedRateLimiter, ModelLimits
 
 limiter = DistributedRateLimiter.redis_from_url("redis://localhost:6379/0")
 adaptive_limits = ModelLimits()
@@ -403,7 +403,7 @@ For lease-resolution helpers, the policy is intentionally conservative:
 - if you provide a model and the library cannot safely verify a mismatch, or Redis lookup fails during model resolution, the library raises `JobResolutionError` instead of silently degrading
 
 ```python
-from essential_rate_limiter import (
+from rate_limiter import (
     DistributedRateLimiter,
     JobResolutionError,
     ModelLimits,
@@ -452,7 +452,7 @@ except JobResolutionError:
 
 ## Public Surface
 
-The top-level `essential_rate_limiter` package exports:
+The top-level `rate_limiter` package exports:
 
 - Limiter and configuration: `DistributedRateLimiter`, `ModelLimits`, `RedisLimiterSettings`, `RateLimitBackoffSettings`, `AdaptivePolicySettings`
 - Errors: `RateLimiterError`, `AcquireTimeoutError`, `ModelBusyError`, `JobResolutionError`, `DuplicateJobError`, `LeaseLostError`, `LeaseNotFoundError`, `CleanupFailureError`, `ConfigurationMismatchError`, `CoordinationStateLostError`
@@ -462,10 +462,10 @@ The top-level `essential_rate_limiter` package exports:
 
 ## Notes
 
-- The package name is `essential-rate-limiter`, but the import name is `essential_rate_limiter`.
+- The distribution, import package, and repository name are all `rate_limiter`.
 - Redis is the distributed coordination backend.
 - The default busy threshold is 30 minutes, configurable through `RedisLimiterSettings`.
-- The retry wrapper is part of the main `essential_rate_limiter` import surface.
+- The retry wrapper is part of the main `rate_limiter` import surface.
 - `job_id` deduplication is scoped per model. If you intentionally reuse the same raw `job_id` across multiple models, pass `model=` to later release-style operations because model-less resolution becomes ambiguous.
 
 ## Cookbook

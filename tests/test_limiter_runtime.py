@@ -9,7 +9,7 @@ from typing import ClassVar
 
 import pytest
 
-from essential_rate_limiter import (
+from rate_limiter import (
     CleanupFailureError,
     CompletionFeedback,
     CompletionStatus,
@@ -23,7 +23,7 @@ from essential_rate_limiter import (
     QueuePriority,
     RedisLimiterSettings,
 )
-from essential_rate_limiter.redis_backend import RedisLease
+from rate_limiter.redis_backend import RedisLease
 
 
 @dataclass(slots=True)
@@ -461,7 +461,7 @@ def _cleanup_warning_records(caplog: pytest.LogCaptureFixture) -> list[logging.L
     return [
         record
         for record in caplog.records
-        if record.name == "essential_rate_limiter"
+        if record.name == "rate_limiter"
         and record.getMessage() == "lease release failed during cleanup"
     ]
 
@@ -470,7 +470,7 @@ def _cleanup_warning_records(caplog: pytest.LogCaptureFixture) -> list[logging.L
 async def test_run_preserves_operation_error_and_aclose_surfaces_release_failure(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    caplog.set_level(logging.WARNING, logger="essential_rate_limiter")
+    caplog.set_level(logging.WARNING, logger="rate_limiter")
     lease = _LeaseStub(release_exception=RuntimeError("release backend failed"))
     limiter = DistributedRateLimiter(_BackendStub(lease))
 
